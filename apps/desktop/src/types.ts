@@ -211,7 +211,9 @@ export interface ShadowrocketLanInfo {
   socks5_uri: string;
   http_uri: string;
   qr_svg: string;
+  http_qr_svg: string;
   manual_summary: string;
+  http_manual_summary: string;
 }
 
 export interface LogEntry {

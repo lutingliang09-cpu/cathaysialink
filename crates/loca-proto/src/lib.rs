@@ -19,7 +19,8 @@ pub use error::{ProtoError, Result};
 pub use fec::{AdaptiveFecConfig, SlidingWindowFecDecoder, SlidingWindowFecEncoder};
 pub use frame::{
     AckPayload, Frame, FrameFlags, FrameType, OpenStreamPayload, PingPayload, PongPayload,
-    TargetAddr, TargetKind, HEADER_LEN, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
+    TargetAddr, TargetKind, HEADER_LEN, MAX_DATAGRAM_FRAME_PAYLOAD, MAX_PAYLOAD_LEN,
+    PROTOCOL_VERSION,
 };
 pub use priority::{classify_traffic, Priority, PriorityQueue};
 pub use reorder::StreamReorderBuffer;

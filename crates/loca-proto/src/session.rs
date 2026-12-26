@@ -19,7 +19,7 @@ use crate::error::{ProtoError, Result};
 use crate::fec::{SlidingWindowFecDecoder, SlidingWindowFecEncoder};
 use crate::frame::{
     AckPayload, Frame, FrameFlags, FrameType, OpenStreamPayload, PingPayload, PongPayload,
-    TargetAddr, TargetKind, MAX_PAYLOAD_LEN,
+    TargetAddr, TargetKind, MAX_DATAGRAM_FRAME_PAYLOAD, MAX_PAYLOAD_LEN,
 };
 use crate::priority::{classify_traffic, Priority, PriorityQueue};
 use crate::reorder::StreamReorderBuffer;
@@ -598,11 +598,19 @@ impl LocaSession {
                             break;
                         }
                     }
-                    if c_tx.send_frames(&batch).await.is_err() {
+                    if let Err(err) = c_tx.send_frames(&batch).await {
+                        if matches!(err, ProtoError::PayloadTooLarge(_, _)) {
+                            tracing::warn!("Skipped oversized frame batch on carrier {carrier_id}: {err}");
+                            continue;
+                        }
                         sess_tx.kill_carrier(carrier_id);
                         break;
                     }
-                } else if c_tx.send_frame(frame).await.is_err() {
+                } else if let Err(err) = c_tx.send_frame(frame).await {
+                    if matches!(err, ProtoError::PayloadTooLarge(_, _)) {
+                        tracing::warn!("Skipped oversized frame on carrier {carrier_id}: {err}");
+                        continue;
+                    }
                     sess_tx.kill_carrier(carrier_id);
                     break;
                 }
@@ -688,6 +696,12 @@ impl LocaSession {
             initial_data: payload,
         }
         .encode()?;
+        if open_like.len() > MAX_DATAGRAM_FRAME_PAYLOAD {
+            return Err(ProtoError::PayloadTooLarge(
+                open_like.len(),
+                MAX_DATAGRAM_FRAME_PAYLOAD,
+            ));
+        }
         let frame_seq = self.alloc_frame_seq();
         let frame = Frame::new(
             FrameType::Datagram,

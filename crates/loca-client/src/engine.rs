@@ -261,30 +261,56 @@ impl LocaClientEngine {
     }
 
     pub async fn save_settings(&self, new_settings: AppSettings) -> anyhow::Result<()> {
-        let prev_sys_proxy = self.settings.lock().system_proxy;
+        let (prev_sys_proxy, prev_lan_share, prev_local_port) = {
+            let s = self.settings.lock();
+            (s.system_proxy, s.lan_share, s.local_port)
+        };
         *self.settings.lock() = new_settings.clone();
         persist_settings(&self.config_path, &new_settings)?;
 
-        let g = self.runtime.lock().await;
-        if let Some(rt) = g.as_ref() {
-            rt.router.update_rules(new_settings.routing.clone());
-            if let Some(sess) = &rt.session {
-                sess.set_engine_mode(new_settings.engine_mode);
+        let mut need_restart_for_bind = false;
+        {
+            let g = self.runtime.lock().await;
+            if let Some(rt) = g.as_ref() {
+                rt.router.update_rules(new_settings.routing.clone());
+                if let Some(sess) = &rt.session {
+                    sess.set_engine_mode(new_settings.engine_mode);
+                }
+                if prev_lan_share != new_settings.lan_share
+                    || prev_local_port != new_settings.local_port
+                {
+                    need_restart_for_bind = true;
+                } else if prev_sys_proxy != new_settings.system_proxy {
+                    let _ =
+                        set_windows_system_proxy(new_settings.system_proxy, new_settings.local_port);
+                    self.log(
+                        "INFO",
+                        if new_settings.system_proxy {
+                            format!(
+                                "Windows 系统代理已实时启用 -> 127.0.0.1:{}",
+                                new_settings.local_port
+                            )
+                        } else {
+                            "Windows 系统代理已实时清除".into()
+                        },
+                    );
+                }
             }
-            if prev_sys_proxy != new_settings.system_proxy {
-                let _ = set_windows_system_proxy(new_settings.system_proxy, new_settings.local_port);
-                self.log(
-                    "INFO",
-                    if new_settings.system_proxy {
-                        format!(
-                            "Windows 系统代理已实时启用 -> 127.0.0.1:{}",
-                            new_settings.local_port
-                        )
+        }
+        if need_restart_for_bind {
+            self.log(
+                "INFO",
+                format!(
+                    "局域网共享/监听端口已变更为 {}:{}，正在无缝重建本地监听...",
+                    if new_settings.lan_share {
+                        "0.0.0.0"
                     } else {
-                        "Windows 系统代理已实时清除".into()
+                        "127.0.0.1"
                     },
-                );
-            }
+                    new_settings.local_port
+                ),
+            );
+            let _ = self.start(None).await;
         }
         Ok(())
     }
@@ -1291,4 +1317,41 @@ pub fn set_windows_system_proxy(enable: bool, port: u16) -> anyhow::Result<()> {
 #[cfg(not(windows))]
 pub fn set_windows_system_proxy(_enable: bool, _port: u16) -> anyhow::Result<()> {
     Ok(())
+}
+
+/// Add Windows Defender Firewall inbound allow rules (Private + Public + Domain profiles)
+/// for both the current LocaProxy executable and its LAN proxy port so office iPhones on
+/// Public/Private Wi-Fi are never silently blocked by Windows Firewall!
+#[cfg(windows)]
+pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
+    use std::process::Command;
+    let exe = std::env::current_exe()?
+        .to_string_lossy()
+        .replace('\'', "''");
+    let inner_cmd = format!(
+        "netsh advfirewall firewall delete rule name=\"LocaProxy LAN\" >$null 2>&1; \
+         netsh advfirewall firewall add rule name=\"LocaProxy LAN\" dir=in action=allow program=\"{exe}\" enable=yes profile=any; \
+         netsh advfirewall firewall delete rule name=\"LocaProxy LAN TCP {port}\" >$null 2>&1; \
+         netsh advfirewall firewall add rule name=\"LocaProxy LAN TCP {port}\" dir=in action=allow protocol=TCP localport={port} enable=yes profile=any"
+    );
+    let ps_arg = format!(
+        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command {}'",
+        format!("'{}'", inner_cmd.replace('\'', "''"))
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_arg])
+        .output()?;
+    if out.status.success() {
+        Ok(format!(
+            "已放行 Windows 防火墙入站规则 (程序 + TCP :{port}，公用/专用 Wi-Fi 均生效)"
+        ))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("防火墙授权已取消或失败: {}", err.trim())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
+    Ok(format!("当前系统无需 Windows 防火墙放行 (端口 :{port})"))
 }

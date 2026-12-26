@@ -201,6 +201,19 @@ async fn apply_preset(state: State<'_, AppState>, preset: String) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn allow_lan_firewall(state: State<'_, AppState>) -> Result<String, String> {
+    let port = state.engine.settings().local_port;
+    let res = tokio::task::spawn_blocking(move || {
+        loca_client::engine::allow_windows_lan_firewall(port)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    state.engine.log("INFO", res.clone());
+    Ok(res)
+}
+
 fn routing_label(preset: RoutingPreset) -> &'static str {
     match preset {
         RoutingPreset::BypassCn => "绕过大陆",
@@ -275,6 +288,7 @@ pub fn run() {
             test_route,
             hide_to_tray,
             apply_preset,
+            allow_lan_firewall,
         ])
         .on_window_event(move |window, event| match event {
             // V2rayN-style Close-to-Tray: clicking window X hides to system tray without stopping proxy!

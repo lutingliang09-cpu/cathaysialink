@@ -12,6 +12,9 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 28;
 /// Sized cleanly below Unicom PPPoE 1480 / LTE 1420 MTU after QUIC/TLS + UDP/IP overhead.
 pub const MAX_PAYLOAD_LEN: usize = 1200;
+/// Maximum payload for encapsulated UDP datagram frames (accommodates 1280-1500B QUIC/EDNS0 packets
+/// + `TargetAddr` header without ever triggering `PayloadTooLarge` carrier eviction!).
+pub const MAX_DATAGRAM_FRAME_PAYLOAD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -115,12 +118,13 @@ impl Frame {
     }
 
     pub fn encode(&self) -> Result<Bytes> {
-        if self.payload.len() > MAX_PAYLOAD_LEN + 64 {
-            // Allow tiny margin for FEC header wrapping a max frame
-            return Err(ProtoError::PayloadTooLarge(
-                self.payload.len(),
-                MAX_PAYLOAD_LEN + 64,
-            ));
+        let limit = if self.frame_type == FrameType::Datagram {
+            MAX_DATAGRAM_FRAME_PAYLOAD
+        } else {
+            MAX_PAYLOAD_LEN + 64
+        };
+        if self.payload.len() > limit {
+            return Err(ProtoError::PayloadTooLarge(self.payload.len(), limit));
         }
         let mut buf = BytesMut::with_capacity(self.encoded_len());
         self.encode_into(&mut buf)?;
@@ -196,8 +200,11 @@ impl Frame {
         }
         let payload_len = u16::from_be_bytes([src[26], src[27]]) as usize;
         let total = HEADER_LEN + payload_len;
-        if total > HEADER_LEN + MAX_PAYLOAD_LEN + 256 {
-            return Err(ProtoError::PayloadTooLarge(payload_len, MAX_PAYLOAD_LEN));
+        if total > HEADER_LEN + MAX_DATAGRAM_FRAME_PAYLOAD {
+            return Err(ProtoError::PayloadTooLarge(
+                payload_len,
+                MAX_DATAGRAM_FRAME_PAYLOAD,
+            ));
         }
         if src.len() < total {
             return Ok(None);
@@ -598,5 +605,29 @@ mod tests {
         assert!(decoded.acks_seq(1000));
         assert!(!decoded.acks_seq(1001));
         assert!(decoded.acks_seq(ranges[129].1));
+    }
+
+    #[test]
+    fn large_datagram_frame_roundtrips_without_payload_too_large() {
+        let open_like = OpenStreamPayload {
+            kind: TargetKind::Udp,
+            target: TargetAddr::Domain("api16-normal-c-alisg.tiktokv.com".into(), 443),
+            initial_data: Bytes::from(vec![0xAB; 1400]),
+        }
+        .encode()
+        .unwrap();
+        let frame = Frame::new(
+            FrameType::Datagram,
+            Priority::P1,
+            42,
+            50001,
+            1,
+            0,
+            open_like,
+        );
+        let encoded = frame.encode().unwrap();
+        let mut buf = BytesMut::from(encoded.as_ref());
+        let decoded = Frame::try_decode_from_buf(&mut buf).unwrap().unwrap();
+        assert_eq!(decoded, frame);
     }
 }

@@ -78,12 +78,26 @@ const TIKTOK_SUFFIXES: &[&str] = &[
     "tiktok.com",
     "tiktokv.com",
     "tiktokv.us",
+    "tiktokv.eu",
     "tiktokcdn.com",
     "tiktokcdn-us.com",
     "tiktokcdn-eu.com",
+    "tiktokrow-cdn.com",
+    "tiktok-row.net",
+    "tiktokglobalshop.com",
     "tiktokw.us",
     "ttlivecdn.com",
+    "ttwstatic.com",
     "byteoversea.com",
+    "byteoversea.net",
+    "byteintl.com",
+    "byteintlapi.com",
+    "byteintlstatic.com",
+    "bytegecko.com",
+    "bytegecko-i18n.com",
+    "byteicdn.com",
+    "bytescm.com",
+    "byteeffecttos-g.com",
     "ibytedtos.com",
     "ibyteimg.com",
     "muscdn.com",
@@ -94,6 +108,7 @@ const TIKTOK_SUFFIXES: &[&str] = &[
     "ipstatp.com",
     "bytedapm.com",
     "capcut.com",
+    "akamaized.net",
 ];
 
 /// Common overseas / GFW-blocked domains guaranteed to route via Proxy under BypassCn.
@@ -407,7 +422,26 @@ impl Router {
     }
 
     pub fn decide_and_count(&self, target: &TargetAddr) -> RouteAction {
-        let action = self.decide_detailed(target).action;
+        self.decide_for_client(target, false)
+    }
+
+    /// Route a connection, respecting LAN devices' own client-side routing (e.g. iPhone Shadowrocket).
+    /// When a LAN phone sends traffic through LocaProxy (e.g. Shadowrocket Global Proxy mode),
+    /// only private LAN / VPS loopback targets stay Direct; all external traffic goes straight through
+    /// the Country Line proxy unless the desktop is explicitly in `Direct` mode!
+    pub fn decide_for_client(&self, target: &TargetAddr, is_lan_device: bool) -> RouteAction {
+        let action = if is_lan_device {
+            let preset = self.rules.read().preset;
+            if preset == RoutingPreset::Direct {
+                RouteAction::Direct
+            } else if self.is_private_or_vps(target) {
+                RouteAction::Direct
+            } else {
+                RouteAction::Proxy
+            }
+        } else {
+            self.decide_detailed(target).action
+        };
         match action {
             RouteAction::Direct => {
                 self.direct_hits.fetch_add(1, Ordering::Relaxed);
@@ -417,6 +451,30 @@ impl Router {
             }
         }
         action
+    }
+
+    fn is_private_or_vps(&self, target: &TargetAddr) -> bool {
+        match target {
+            TargetAddr::Ipv4(ip, _) => is_private_v4(*ip) || ip.to_string() == self.vps_host,
+            TargetAddr::Ipv6(ip, _) => {
+                ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+            }
+            TargetAddr::Domain(dom, _) => {
+                let host = dom.trim_end_matches('.').to_ascii_lowercase();
+                if host == "localhost"
+                    || host == self.vps_host
+                    || host.ends_with(".local")
+                    || host.ends_with(".lan")
+                    || host.ends_with(".internal")
+                {
+                    return true;
+                }
+                if let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>() {
+                    return is_private_v4(v4) || v4.to_string() == self.vps_host;
+                }
+                false
+            }
+        }
     }
 
     /// Test an arbitrary domain or IPv4 string against current rules (powers UI Rule Tester).

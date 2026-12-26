@@ -305,7 +305,28 @@ async fn handle_socks5(
     stream.read_exact(&mut nmethods).await?;
     let mut methods = vec![0u8; nmethods[0] as usize];
     stream.read_exact(&mut methods).await?;
-    stream.write_all(&[0x05, 0x00]).await?;
+
+    // Accept No-Auth (0x00) preferentially, or RFC 1929 Username/Password (0x02) cleanly if
+    // a mobile client (e.g. Shadowrocket imported with empty `:@`) only offers 0x02!
+    if methods.contains(&0x00) {
+        stream.write_all(&[0x05, 0x00]).await?;
+    } else if methods.contains(&0x02) {
+        stream.write_all(&[0x05, 0x02]).await?;
+        let mut ver = [0u8; 1];
+        stream.read_exact(&mut ver).await?;
+        let mut ulen = [0u8; 1];
+        stream.read_exact(&mut ulen).await?;
+        let mut ubuf = vec![0u8; ulen[0] as usize];
+        stream.read_exact(&mut ubuf).await?;
+        let mut plen = [0u8; 1];
+        stream.read_exact(&mut plen).await?;
+        let mut pbuf = vec![0u8; plen[0] as usize];
+        stream.read_exact(&mut pbuf).await?;
+        stream.write_all(&[0x01, 0x00]).await?;
+    } else {
+        stream.write_all(&[0x05, 0xFF]).await?;
+        anyhow::bail!("no acceptable socks5 auth method");
+    }
 
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr).await?;
@@ -314,10 +335,11 @@ async fn handle_socks5(
     }
     let cmd = hdr[1];
     let target = read_socks5_addr(&mut stream, hdr[3]).await?;
+    let is_lan = !peer.ip().is_loopback();
 
     match cmd {
         0x01 => {
-            let action = router.decide_and_count(&target);
+            let action = router.decide_for_client(&target, is_lan);
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
@@ -362,12 +384,18 @@ async fn handle_socks5(
             let sock_rx = udp_sock.clone();
             let routes_c = udp_routes.clone();
             let udp_task = tokio::spawn(async move {
-                let mut buf = vec![0u8; 2048];
+                let mut buf = vec![0u8; 4096];
                 loop {
                     let Ok((n, client_addr)) = sock_rx.recv_from(&mut buf).await else {
                         break;
                     };
                     if let Some((dst, payload)) = decode_socks5_udp_packet(&buf[..n]) {
+                        // Drop QUIC/HTTP3 UDP :443 cleanly! Forces TikTok iOS/Android Apps on
+                        // Shadowrocket to fall back instantaneously (<50ms) to HTTP/2 over TCP :443,
+                        // preventing QUIC-in-QUIC MTU stalls and residential-proxy UDP IP leaks.
+                        if dst.port() == 443 || payload.len() > 3800 {
+                            continue;
+                        }
                         routes_c.insert(udp_sid, (sock_rx.clone(), client_addr));
                         let _ = sess_c
                             .send_datagram(udp_sid, dst, Bytes::copy_from_slice(payload))
@@ -415,9 +443,10 @@ async fn handle_http(
     let method = parts.next().unwrap_or("");
     let uri = parts.next().unwrap_or("");
 
+    let is_lan = !peer.ip().is_loopback();
     if method.eq_ignore_ascii_case("CONNECT") {
         let target = parse_host_port(uri, 443)?;
-        let action = router.decide_and_count(&target);
+        let action = router.decide_for_client(&target, is_lan);
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: LocaProxy/2.0\r\n\r\n")
             .await?;
@@ -448,7 +477,7 @@ async fn handle_http(
             parse_host_port(host_hdr, 80)?
         };
 
-        let action = router.decide_and_count(&target);
+        let action = router.decide_for_client(&target, is_lan);
         let copied = match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;

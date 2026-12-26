@@ -1428,6 +1428,17 @@ export const App: React.FC = () => {
         <QrModal
           info={dash.shadowrocket_lan}
           lanEnabled={Boolean(settings?.lan_share && dash.running)}
+          lanDevices={dash.lan_devices}
+          onAllowFirewall={async () => {
+            if (!isTauri()) return;
+            try {
+              const msg = await invoke<string>("allow_lan_firewall");
+              notify(msg);
+              await refreshAll();
+            } catch (e) {
+              notify(`防火墙放行失败: ${e}`);
+            }
+          }}
           onClose={() => setShowQr(false)}
           onCopy={copyText}
         />

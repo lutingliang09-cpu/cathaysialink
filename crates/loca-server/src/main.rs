@@ -16,7 +16,7 @@ use bytes::Bytes;
 use clap::Parser;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
@@ -265,9 +265,18 @@ impl ServerRuntime {
             }
         });
 
-        // Spawn Full-Cone UDP datagram handler (remote DNS, zero DNS leak + traffic accounting!)
+        // Spawn residential-safe UDP datagram handler:
+        // - When the Country Line uses a dedicated residential SOCKS5/HTTP outbound:
+        //   * Port 53 (DNS): resolve via RFC 1035 DNS-over-TCP through the Country Line's residential
+        //     proxy (100% localized DNS, zero VPS IP leak!), falling back to VPS UDP :53 only if
+        //     the upstream residential proxy filters port 53.
+        //   * Non-53 UDP (e.g. QUIC UDP :443): dropped cleanly so TikTok iOS/Android Apps NEVER leak
+        //     the Germany VPS datacenter IP and instantaneously fall back to HTTP/2 over TCP :443!
+        // - When the Country Line is VPS direct egress (`!outbound.enabled`): Full-Cone UDP NAT.
+        let panel_udp = self.panel.clone();
         let session_udp = session.clone();
         let counter_udp = self.counter_for(&line_id);
+        let lid_udp = line_id.clone();
         let managed_udp = managed;
         tokio::spawn(async move {
             let udp_nat: Arc<DashMap<u32, Arc<UdpSocket>>> = Arc::new(DashMap::new());
@@ -276,6 +285,55 @@ impl ServerRuntime {
                 counter_udp
                     .up
                     .fetch_add(dg.payload.len() as u64, Ordering::Relaxed);
+
+                let outbound_cfg = {
+                    let now = unix_now_secs();
+                    let db = panel_udp.db.read();
+                    match db.find_line(&lid_udp) {
+                        Some(line) if line.evaluate_status(now) == TenantStatus::Active => {
+                            line.outbound.clone()
+                        }
+                        _ => continue,
+                    }
+                };
+
+                if outbound_cfg.enabled && !outbound_cfg.host.is_empty() {
+                    if dg.target.port() == 53 {
+                        let reply_sess = session_udp.clone();
+                        let c_reply = counter_udp.clone();
+                        let target_dns = dg.target.clone();
+                        let query = dg.payload.clone();
+                        let sid = dg.stream_id;
+                        tokio::spawn(async move {
+                            let resp = match query_dns_over_tcp_via_outbound(
+                                &target_dns,
+                                &outbound_cfg,
+                                &query,
+                            )
+                            .await
+                            {
+                                Ok(ans) => Ok(ans),
+                                Err(e) => {
+                                    debug!("Residential DNS-over-TCP to {target_dns} failed ({e}); falling back to VPS UDP :53");
+                                    query_dns_over_udp_direct(&target_dns, &query).await
+                                }
+                            };
+                            if let Ok(ans) = resp {
+                                c_reply.down.fetch_add(ans.len() as u64, Ordering::Relaxed);
+                                let _ = reply_sess
+                                    .send_datagram(sid, target_dns, Bytes::from(ans))
+                                    .await;
+                            }
+                        });
+                    } else {
+                        debug!(
+                            "Line {lid_udp}: dropped non-DNS UDP {} on residential outbound (prevents VPS IP leak / forces HTTP/2 TCP)",
+                            dg.target
+                        );
+                    }
+                    continue;
+                }
+
                 let sock = if let Some(s) = udp_nat.get(&dg.stream_id) {
                     s.clone()
                 } else {
@@ -344,6 +402,55 @@ impl ServerRuntime {
         info!("Created multi-tenant LocaSession {session_id:#x} for line={line_id}");
         session
     }
+}
+
+/// RFC 1035 DNS-over-TCP over the Country Line's residential SOCKS5/HTTP proxy.
+/// Guarantees localized DNS answers from the target country's residential IP with zero VPS DNS leak!
+async fn query_dns_over_tcp_via_outbound(
+    target: &TargetAddr,
+    upstream: &UpstreamProxyConfig,
+    query: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    if query.len() > u16::MAX as usize {
+        anyhow::bail!("DNS query too large");
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut s = outbound::dial_outbound_tcp(target, upstream).await?;
+        let mut frame = Vec::with_capacity(2 + query.len());
+        frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        frame.extend_from_slice(query);
+        s.write_all(&frame).await?;
+        let mut len_buf = [0u8; 2];
+        s.read_exact(&mut len_buf).await?;
+        let resp_len = u16::from_be_bytes(len_buf) as usize;
+        if resp_len == 0 || resp_len > 3800 {
+            anyhow::bail!("invalid DNS-over-TCP response len {resp_len}");
+        }
+        let mut resp = vec![0u8; resp_len];
+        s.read_exact(&mut resp).await?;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DNS-over-TCP timeout"))?
+}
+
+/// Direct overseas VPS UDP :53 fallback (only used if residential SOCKS5 proxy blocks TCP :53).
+async fn query_dns_over_udp_direct(target: &TargetAddr, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let dest = lookup_host(target.to_string())
+            .await?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("DNS target unresolved"))?;
+        let bind = if dest.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = UdpSocket::bind(bind).await?;
+        sock.send_to(query, dest).await?;
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = sock.recv_from(&mut buf).await?;
+        buf.truncate(n);
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("direct UDP DNS timeout"))?
 }
 
 #[tokio::main]

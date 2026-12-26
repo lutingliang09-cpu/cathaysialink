@@ -1,6 +1,6 @@
 [package]
 name = "locaproxy-desktop"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "LocaProxy v2.0 Desktop Cockpit powered by LocaProto v1.3"
 

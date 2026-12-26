@@ -14,7 +14,9 @@ pub struct ShadowrocketLanInfo {
     pub socks5_uri: String,
     pub http_uri: String,
     pub qr_svg: String,
+    pub http_qr_svg: String,
     pub manual_summary: String,
+    pub http_manual_summary: String,
 }
 
 /// Detect the PC's primary LAN IPv4 address without sending any network packets.
@@ -33,19 +35,22 @@ pub fn detect_lan_ipv4() -> String {
     "127.0.0.1".to_string()
 }
 
-/// Build Shadowrocket `socks://` and `http://` share URIs + crisp inline SVG QR code.
-/// Shadowrocket natively imports `socks://<base64(":@host:port")>?remarks=LocaProxy-LAN`!
-pub fn build_shadowrocket_lan_info(port: u16, remark: &str) -> ShadowrocketLanInfo {
-    let lan_ip = detect_lan_ipv4();
-    let encoded_host = STANDARD.encode(format!(":@{lan_ip}:{port}"));
-    let safe_remark = remark.replace(' ', "-");
-    let socks5_uri = format!("socks://{encoded_host}?remarks={safe_remark}#LocaProxy-LAN");
-    let http_uri = format!(
-        "http://{}?remarks={safe_remark}-HTTP",
-        STANDARD.encode(format!("{lan_ip}:{port}"))
-    );
+fn percent_encode_remark(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
 
-    let qr_svg = QrCode::new(socks5_uri.as_bytes())
+fn render_qr_svg(content: &str) -> String {
+    QrCode::new(content.as_bytes())
         .map(|code| {
             code.render::<svg::Color<'_>>()
                 .min_dimensions(220, 220)
@@ -54,9 +59,23 @@ pub fn build_shadowrocket_lan_info(port: u16, remark: &str) -> ShadowrocketLanIn
                 .quiet_zone(true)
                 .build()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Build Shadowrocket `http://` (recommended single-TCP-port mode for TikTok iOS App!) and
+/// `socks://` share URIs + crisp inline SVG QR codes.
+pub fn build_shadowrocket_lan_info(port: u16, remark: &str) -> ShadowrocketLanInfo {
+    let lan_ip = detect_lan_ipv4();
+    let encoded_host = STANDARD.encode(format!(":@{lan_ip}:{port}"));
+    let safe_remark = percent_encode_remark(remark.trim());
+    let socks5_uri = format!("socks://{encoded_host}?remarks={safe_remark}#LocaProxy-LAN");
+    let http_uri = format!("http://{encoded_host}?remarks={safe_remark}-HTTP#LocaProxy-HTTP");
+
+    let qr_svg = render_qr_svg(&socks5_uri);
+    let http_qr_svg = render_qr_svg(&http_uri);
 
     let manual_summary = format!("类型: SOCKS5  |  服务器: {lan_ip}  |  端口: {port}");
+    let http_manual_summary = format!("类型: HTTP  |  服务器: {lan_ip}  |  端口: {port}");
 
     ShadowrocketLanInfo {
         lan_ip,
@@ -64,7 +83,9 @@ pub fn build_shadowrocket_lan_info(port: u16, remark: &str) -> ShadowrocketLanIn
         socks5_uri,
         http_uri,
         qr_svg,
+        http_qr_svg,
         manual_summary,
+        http_manual_summary,
     }
 }
 
@@ -74,8 +95,10 @@ mod tests {
 
     #[test]
     fn generates_valid_shadowrocket_qr_svg() {
-        let info = build_shadowrocket_lan_info(10808, "LocaProxy-TikTok");
+        let info = build_shadowrocket_lan_info(10808, "🇶🇦 qa-卡塔尔专线");
         assert!(info.socks5_uri.starts_with("socks://"));
+        assert!(info.http_uri.starts_with("http://"));
         assert!(info.qr_svg.contains("<svg"));
+        assert!(info.http_qr_svg.contains("<svg"));
     }
 }
