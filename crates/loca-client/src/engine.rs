@@ -1324,30 +1324,50 @@ pub fn set_windows_system_proxy(_enable: bool, _port: u16) -> anyhow::Result<()>
 /// Public/Private Wi-Fi are never silently blocked by Windows Firewall!
 #[cfg(windows)]
 pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
-    let exe = std::env::current_exe()?
-        .to_string_lossy()
-        .replace('\'', "''");
-    let inner_cmd = format!(
-        "netsh advfirewall firewall delete rule name=\"LocaProxy LAN\" >$null 2>&1; \
-         netsh advfirewall firewall add rule name=\"LocaProxy LAN\" dir=in action=allow program=\"{exe}\" enable=yes profile=any; \
-         netsh advfirewall firewall delete rule name=\"LocaProxy LAN TCP {port}\" >$null 2>&1; \
-         netsh advfirewall firewall add rule name=\"LocaProxy LAN TCP {port}\" dir=in action=allow protocol=TCP localport={port} enable=yes profile=any"
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let script_path = std::env::temp_dir().join("locaproxy_allow_lan_fw.ps1");
+
+    // Write a standalone .ps1 file to avoid all PowerShell Start-Process nested-quote pitfalls
+    // (works reliably with spaces, Chinese usernames, and any Windows locale!).
+    let script_body = format!(
+        "$ErrorActionPreference = 'Continue'\r\n\
+         netsh advfirewall firewall delete rule name=\"LocaProxy LAN\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"LocaProxy LAN\" dir=in action=allow program=\"{exe}\" enable=yes profile=any | Out-Null\r\n\
+         netsh advfirewall firewall delete rule name=\"LocaProxy LAN TCP {port}\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"LocaProxy LAN TCP {port}\" dir=in action=allow protocol=TCP localport={port} enable=yes profile=any | Out-Null\r\n\
+         netsh advfirewall firewall delete rule name=\"LocaProxy LAN UDP {port}\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"LocaProxy LAN UDP {port}\" dir=in action=allow program=\"{exe}\" protocol=UDP enable=yes profile=any | Out-Null\r\n\
+         exit 0\r\n"
     );
-    let ps_arg = format!(
-        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command {}'",
-        format!("'{}'", inner_cmd.replace('\'', "''"))
+    std::fs::write(&script_path, script_body.as_bytes())?;
+
+    let escaped_path = script_path.to_string_lossy().replace('\'', "''");
+    let launcher = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped_path}'); exit $p.ExitCode"
     );
+
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &launcher,
+        ])
         .output()?;
+    let _ = std::fs::remove_file(&script_path);
+
     if out.status.success() {
         Ok(format!(
-            "已放行 Windows 防火墙入站规则 (程序 + TCP :{port}，公用/专用 Wi-Fi 均生效)"
+            "已成功放行 Windows 防火墙 (程序 + TCP :{port} + UDP，公用/专用 Wi-Fi 全通)"
         ))
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("防火墙授权已取消或失败: {}", err.trim())
+        anyhow::bail!("管理员授权被取消或执行失败（请在弹出的 UAC 框点「是」）")
     }
 }
 

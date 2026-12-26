@@ -559,17 +559,17 @@ body,
 .qr-frame {
   background: #ffffff;
   border-radius: 12px;
-  padding: 12px;
-  width: 244px;
-  height: 244px;
+  padding: 10px;
+  width: 204px;
+  height: 204px;
   margin: 0 auto;
   display: grid;
   place-items: center;
 }
 
 .qr-frame svg {
-  width: 220px;
-  height: 220px;
+  width: 184px;
+  height: 184px;
 }
 
 .log-box {

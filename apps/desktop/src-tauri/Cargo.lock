@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "locaproxy-desktop"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "loca-client",
  "loca-proto",

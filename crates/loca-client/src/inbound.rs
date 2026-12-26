@@ -478,16 +478,20 @@ async fn handle_http(
         };
 
         let action = router.decide_for_client(&target, is_lan);
+        // Convert absolute-form proxy request (`GET http://host/path HTTP/1.1`) to origin-form
+        // (`GET /path HTTP/1.1`) so strict origin servers (including Shadowrocket connectivity tests)
+        // always respond cleanly!
+        let forward_buf = rewrite_proxy_http_request(&header_buf);
         let copied = match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;
-                remote.write_all(&header_buf).await?;
+                remote.write_all(&forward_buf).await?;
                 let (a, b) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
                 a + b
             }
             RouteAction::Proxy => {
                 backend
-                    .proxy_tcp(&mut stream, target, Some(&header_buf))
+                    .proxy_tcp(&mut stream, target, Some(&forward_buf))
                     .await?
             }
         };
@@ -606,4 +610,37 @@ fn encode_socks5_udp_packet(addr: &TargetAddr, payload: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(payload);
     out
+}
+
+fn rewrite_proxy_http_request(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let Some((first_line, rest)) = text.split_once("\r\n") else {
+        return raw.to_vec();
+    };
+    let mut parts = first_line.splitn(3, ' ');
+    let (Some(method), Some(uri), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
+        return raw.to_vec();
+    };
+    let new_uri = if let Some(after_scheme) = uri.strip_prefix("http://") {
+        match after_scheme.find('/') {
+            Some(pos) => &after_scheme[pos..],
+            None => "/",
+        }
+    } else {
+        uri
+    };
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&format!("{method} {new_uri} {ver}\r\n"));
+    for line in rest.split("\r\n") {
+        if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    // Remove extra trailing \r\n added by loop when `rest` ended with \r\n\r\n
+    if out.ends_with("\r\n\r\n\r\n") {
+        out.truncate(out.len() - 2);
+    }
+    out.into_bytes()
 }

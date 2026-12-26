@@ -37,7 +37,11 @@ export const QrModal: React.FC<Props> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-box"
+        style={{ gap: 11, padding: "16px 20px", maxWidth: 460 }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="section-head" style={{ marginBottom: 0 }}>
           <div className="section-title">
             <Smartphone size={17} color="#06b6d4" />
@@ -49,22 +53,22 @@ export const QrModal: React.FC<Props> = ({
         </div>
 
         {!lanEnabled && (
-          <div className="badge amber" style={{ borderRadius: 10, padding: "8px 12px" }}>
-            提示：请先打开总控台「局域网代理共享」并启动连接，手机即可扫描接入！
+          <div className="badge amber" style={{ borderRadius: 10, padding: "7px 10px" }}>
+            提示：请先打开总控台「局域网共享」并连接节点！
           </div>
         )}
 
         <div style={{ display: "flex", gap: 8 }}>
           <button
             className={`btn ${proto === "http" ? "btn-cyan" : ""}`}
-            style={{ flex: 1, justifyContent: "center" }}
+            style={{ flex: 1, justifyContent: "center", padding: "7px 10px", fontSize: 12.5 }}
             onClick={() => setProto("http")}
           >
             HTTP 代理（推荐 · 刷 TikTok 最稳）
           </button>
           <button
             className={`btn ${proto === "socks5" ? "btn-cyan" : ""}`}
-            style={{ flex: 1, justifyContent: "center" }}
+            style={{ flex: 1, justifyContent: "center", padding: "7px 10px", fontSize: 12.5 }}
             onClick={() => setProto("socks5")}
           >
             SOCKS5 代理（含远程 DNS）
@@ -73,16 +77,17 @@ export const QrModal: React.FC<Props> = ({
 
         <div
           className="qr-frame"
+          style={{ padding: 10, width: 204, height: 204 }}
           dangerouslySetInnerHTML={{ __html: activeSvg }}
         />
 
-        <div className="card" style={{ padding: "12px 14px", background: "var(--bg-elevated)" }}>
-          <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>
+        <div className="card" style={{ padding: "10px 12px", background: "var(--bg-elevated)" }}>
+          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 3 }}>
             {proto === "http"
-              ? "单端口 HTTP 隧道（免 UDP 防火墙阻断、自动走 HTTP/2 防 TikTok 断流与串 IP）"
-              : "SOCKS5 协议（自动过滤 QUIC UDP:443 并走住宅 DNS-over-TCP 零泄露）"}
+              ? "单端口 HTTP 隧道（免 UDP 阻断、走 HTTP/2 防 TikTok 断流与串 IP）"
+              : "SOCKS5 协议（自动拦截 QUIC UDP:443 并走住宅 DNS-over-TCP 零泄露）"}
           </div>
-          <div className="mono" style={{ fontWeight: 700, fontSize: 13.5 }}>
+          <div className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
             {activeSummary}
           </div>
         </div>
@@ -90,7 +95,7 @@ export const QrModal: React.FC<Props> = ({
         {lanDevices.length > 0 ? (
           <div
             className="badge green"
-            style={{ borderRadius: 10, padding: "8px 12px", display: "flex", alignItems: "center", gap: 8 }}
+            style={{ borderRadius: 10, padding: "7px 10px", display: "flex", alignItems: "center", gap: 8 }}
           >
             <CheckCircle2 size={15} />
             已连通 {lanDevices.length} 台手机：
@@ -100,7 +105,7 @@ export const QrModal: React.FC<Props> = ({
           <div
             className="card"
             style={{
-              padding: "10px 12px",
+              padding: "9px 12px",
               background: "rgba(245, 158, 11, 0.08)",
               border: "1px solid rgba(245, 158, 11, 0.28)",
               display: "flex",
@@ -109,9 +114,9 @@ export const QrModal: React.FC<Props> = ({
               gap: 10,
             }}
           >
-            <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
               <Wifi size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-              尚未检测到手机接入：Windows「公用 Wi-Fi」默认会拦截局域网入站，建议点右侧一键放行防火墙。
+              尚未检测到手机接入：Windows「公用 Wi-Fi」默认拦截局域网入站，请先点右侧一键放行防火墙（弹出 UAC 点「是」）。
             </div>
             <button
               className="btn btn-primary"
@@ -124,19 +129,15 @@ export const QrModal: React.FC<Props> = ({
           </div>
         )}
 
-        <div style={{ fontSize: 12.5, color: "var(--text-muted)", lineHeight: 1.65 }}>
-          <b>使用步骤：</b>
-          <br />
-          1. 确保 iPhone 与当前电脑连在<b>同一局域网 / Wi-Fi</b>（首次共享建议点上方「放行防火墙」）；
-          <br />
-          2. 打开 <b>Shadowrocket</b> → 左上角扫码扫描上方二维码（优先推荐 <b>HTTP 代理</b>，单端口最稳）；
-          <br />
-          3. 选中导入的节点，点「连通性测试」看到绿色延迟后开启开关即可极速刷 TikTok App！
+        <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
+          <b>3 步接入：</b>1. 确保手机与电脑在同一 Wi-Fi 网段（如 192.168.1.x）并点上方「放行防火墙」；
+          2. Shadowrocket 左上角扫码；3. 选中节点点「连通性测试」见绿色毫秒数后开开关即可。
         </div>
 
-        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button
             className="btn"
+            style={{ padding: "7px 11px", fontSize: 12.5 }}
             disabled={fwBusy}
             onClick={handleFw}
           >
@@ -144,6 +145,7 @@ export const QrModal: React.FC<Props> = ({
           </button>
           <button
             className="btn btn-cyan"
+            style={{ padding: "7px 11px", fontSize: 12.5 }}
             onClick={() =>
               onCopy(
                 activeUri,

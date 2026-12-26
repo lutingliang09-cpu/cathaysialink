@@ -9,7 +9,7 @@
 ### 1. 桌面端客户端下载（Windows / macOS，直接发给团队电脑安装）
 前往 [**GitHub Releases 最新版本**](https://github.com/lutingliang09-cpu/locaproxy/releases/latest) 下载：
 
-* **Windows 安装版（推荐）**：`LocaProxy_2.0.1_x64-setup.exe`（标准向导安装，自动创建桌面快捷方式与卸载入口，免管理员权限）
+* **Windows 安装版（推荐）**：`LocaProxy_2.0.2_x64-setup.exe`（标准向导安装，自动创建桌面快捷方式与卸载入口，免管理员权限）
 * **Windows 绿色免安装版**：`LocaProxy-windows-x64-portable.exe`（单文件直接双击运行）
 * **macOS Apple Silicon (M1–M4)**：`LocaProxy-macos-arm64.dmg`
 * **macOS Intel**：`LocaProxy-macos-x64.dmg`
