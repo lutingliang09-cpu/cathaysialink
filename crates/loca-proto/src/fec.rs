@@ -1,0 +1,679 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ProtoError, Result};
+use crate::frame::{Frame, FrameFlags, FrameType};
+use crate::priority::Priority;
+
+/// GF(2^8) arithmetic with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
+struct Gf256Tables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+impl Gf256Tables {
+    const fn new() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        let mut i = 0;
+        while i < 255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if (x & 0x100) != 0 {
+                x ^= 0x11D;
+            }
+            i += 1;
+        }
+        exp[510] = exp[0];
+        exp[511] = exp[1];
+        Self { exp, log }
+    }
+}
+
+static GF: Gf256Tables = Gf256Tables::new();
+
+#[inline]
+fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let idx = GF.log[a as usize] as usize + GF.log[b as usize] as usize;
+    GF.exp[idx]
+}
+
+#[inline]
+fn gf_inv(a: u8) -> u8 {
+    debug_assert!(a != 0);
+    let idx = 255usize - GF.log[a as usize] as usize;
+    GF.exp[idx]
+}
+
+/// Deterministic non-zero Cauchy/Vandermonde coefficient in GF(2^8) for `(seed, offset)`.
+/// Guarantees full-rank submatrices for recovering multi-packet burst erasures.
+#[inline]
+fn fec_coeff(seed: u8, offset: usize) -> u8 {
+    // Cauchy matrix entry 1 / (x_i ^ y_j) where x_i in [1..=127], y_j in [128..=255]
+    // Distinct x_i and y_j guarantees every square submatrix is invertible over GF(2^8)!
+    let xi = (seed % 127) + 1;
+    let yj = ((offset as u8) % 128) | 0x80;
+    gf_inv(xi ^ yj)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveFecConfig {
+    pub enabled: bool,
+    /// Hard redundancy cap to prevent Kcptun-style traffic amplification avalanche (default 0.20 = 20%).
+    pub max_redundancy: f32,
+    /// Loss threshold below which zero FEC overhead is transmitted (default 0.01 = 1%).
+    pub min_loss_trigger: f32,
+    /// Sliding window length in source frames (default 10).
+    pub window_size: usize,
+    /// Proactive protection for P0 control/API frames when loss >= 2%.
+    pub protect_p0_proactively: bool,
+}
+
+impl Default for AdaptiveFecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_redundancy: 0.20,
+            min_loss_trigger: 0.008,
+            window_size: 12,
+            protect_p0_proactively: true,
+        }
+    }
+}
+
+/// Encoded sliding-window repair payload placed inside a `FrameType::FecRepair` frame.
+/// Carries an exact 64-bit `member_mask` so P0 priority preemption (non-contiguous `frame_seq`)
+/// NEVER causes encoder/decoder equation mismatch!
+#[derive(Debug, Clone)]
+pub struct RepairPacket {
+    pub base_seq: u64,
+    /// Bit `off` (0..64) set iff `base_seq + off` was included in this linear combination.
+    pub member_mask: u64,
+    pub seed: u8,
+    /// Length-prefixed + 4-byte BLAKE3-verified source frame bytes linearized over GF(2^8).
+    pub coded_data: Bytes,
+}
+
+impl RepairPacket {
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::with_capacity(17 + self.coded_data.len());
+        out.put_u64(self.base_seq);
+        out.put_u64(self.member_mask);
+        out.put_u8(self.seed);
+        out.put_slice(&self.coded_data);
+        out.freeze()
+    }
+
+    pub fn decode(mut buf: Bytes) -> Result<Self> {
+        if buf.len() < 17 {
+            return Err(ProtoError::MalformedPayload("truncated fec repair".into()));
+        }
+        let base_seq = buf.get_u64();
+        let member_mask = buf.get_u64();
+        let seed = buf.get_u8();
+        Ok(Self {
+            base_seq,
+            member_mask,
+            seed,
+            coded_data: buf,
+        })
+    }
+}
+
+fn pack_source_bytes(frame: &Frame) -> Result<Vec<u8>> {
+    let encoded = frame.encode()?;
+    let tag = blake3::hash(&encoded);
+    let mut padded = Vec::with_capacity(6 + encoded.len());
+    padded.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+    padded.extend_from_slice(&tag.as_bytes()[0..4]);
+    padded.extend_from_slice(&encoded);
+    Ok(padded)
+}
+
+/// Sender-side adaptive sliding-window GF(2^8) Cauchy FEC encoder.
+pub struct SlidingWindowFecEncoder {
+    cfg: AdaptiveFecConfig,
+    window: VecDeque<(u64, Vec<u8>)>,
+    credit: f32,
+    seed_counter: u8,
+    pub repair_frames_emitted: u64,
+}
+
+impl SlidingWindowFecEncoder {
+    pub fn new(cfg: AdaptiveFecConfig) -> Self {
+        Self {
+            window: VecDeque::with_capacity(cfg.window_size + 2),
+            cfg,
+            credit: 0.0,
+            seed_counter: 1,
+            repair_frames_emitted: 0,
+        }
+    }
+
+    pub fn config(&self) -> &AdaptiveFecConfig {
+        &self.cfg
+    }
+
+    pub fn set_config(&mut self, cfg: AdaptiveFecConfig) {
+        self.cfg = cfg;
+        while self.window.len() > self.cfg.window_size {
+            self.window.pop_front();
+        }
+    }
+
+    /// Compute current adaptive redundancy ratio (0.0 ..= max_redundancy).
+    pub fn current_redundancy(&self, measured_loss: f32) -> f32 {
+        if !self.cfg.enabled || measured_loss < self.cfg.min_loss_trigger {
+            return 0.0;
+        }
+        (measured_loss * 1.35).clamp(0.0, self.cfg.max_redundancy)
+    }
+
+    /// Feed a newly transmitted source frame; returns 0 or more `FecRepair` frames to send immediately.
+    pub fn on_source_frame(
+        &mut self,
+        source_frame: &Frame,
+        measured_loss: f32,
+        next_repair_seq: &mut impl FnMut() -> u64,
+    ) -> Result<Vec<Frame>> {
+        if !self.cfg.enabled {
+            return Ok(Vec::new());
+        }
+        // Only feed monotonically advancing fresh frames into the sliding FEC window
+        // (rescued/retransmitted frames with older seqs are already protected separately).
+        if let Some(&(last_s, _)) = self.window.back() {
+            if source_frame.frame_seq <= last_s {
+                return Ok(Vec::new());
+            }
+        }
+        let padded = pack_source_bytes(source_frame)?;
+
+        self.window.push_back((source_frame.frame_seq, padded));
+        // Keep window within 64-seq bitmask span and configured `window_size`
+        let newest = source_frame.frame_seq;
+        while self.window.len() > self.cfg.window_size
+            || self
+                .window
+                .front()
+                .map(|&(s, _)| newest.saturating_sub(s) >= 64)
+                .unwrap_or(false)
+        {
+            self.window.pop_front();
+        }
+
+        let redundancy = self.current_redundancy(measured_loss);
+        if redundancy <= 0.0 {
+            self.credit = 0.0;
+            return Ok(Vec::new());
+        }
+
+        self.credit += redundancy;
+        // Proactive single repair boost for P0 control/API frames under active loss
+        if self.cfg.protect_p0_proactively
+            && source_frame.priority == Priority::P0
+            && measured_loss >= 0.02
+            && self.credit < 1.0
+        {
+            self.credit += (redundancy * 1.5).min(0.5);
+        }
+
+        let mut repairs = Vec::new();
+        while self.credit >= 1.0 && !self.window.is_empty() {
+            self.credit -= 1.0;
+            let repair_frame =
+                self.emit_repair(source_frame.session_id, source_frame.priority, next_repair_seq())?;
+            repairs.push(repair_frame);
+            if repairs.len() >= 2 {
+                // Burst safety cap
+                break;
+            }
+        }
+        Ok(repairs)
+    }
+
+    /// Force-emit `count` distinct repair symbols covering the current sliding window (used for P0 flush / tests).
+    pub fn force_emit_repairs(
+        &mut self,
+        session_id: u64,
+        priority: Priority,
+        count: usize,
+        next_repair_seq: &mut impl FnMut() -> u64,
+    ) -> Result<Vec<Frame>> {
+        if self.window.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.emit_repair(session_id, priority, next_repair_seq())?);
+        }
+        Ok(out)
+    }
+
+    fn emit_repair(
+        &mut self,
+        session_id: u64,
+        priority: Priority,
+        repair_frame_seq: u64,
+    ) -> Result<Frame> {
+        let base_seq = self.window.iter().map(|(s, _)| *s).min().unwrap();
+        let max_len = self.window.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+
+        let seed = self.seed_counter;
+        self.seed_counter = self.seed_counter.wrapping_add(1);
+        if self.seed_counter == 0 {
+            self.seed_counter = 1;
+        }
+
+        let mut member_mask = 0u64;
+        let mut acc = vec![0u8; max_len];
+        for (seq, data) in &self.window {
+            let offset = seq.saturating_sub(base_seq) as usize;
+            if offset >= 64 {
+                continue;
+            }
+            member_mask |= 1u64 << offset;
+            let c = fec_coeff(seed, offset);
+            for (dst, &src) in acc.iter_mut().zip(data.iter()) {
+                *dst ^= gf_mul(c, src);
+            }
+        }
+
+        let repair = RepairPacket {
+            base_seq,
+            member_mask,
+            seed,
+            coded_data: Bytes::from(acc),
+        };
+        self.repair_frames_emitted += 1;
+        Ok(Frame::new(
+            FrameType::FecRepair,
+            priority,
+            session_id,
+            0,
+            repair_frame_seq,
+            0,
+            repair.encode(),
+        )
+        .with_flags(FrameFlags::new(FrameFlags::FEC_PROTECTED)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredRepair {
+    base_seq: u64,
+    member_mask: u64,
+    seed: u8,
+    coded: Vec<u8>,
+}
+
+impl StoredRepair {
+    fn member_offsets(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let base = self.base_seq;
+        let mask = self.member_mask;
+        (0..64usize).filter_map(move |off| {
+            ((mask & (1u64 << off)) != 0).then_some((off, base + off as u64))
+        })
+    }
+}
+
+/// Receiver-side sliding-window GF(2^8) Gaussian elimination decoder.
+/// Recovers single OR multi-packet consecutive burst erasures in 0 extra RTT.
+pub struct SlidingWindowFecDecoder {
+    max_history: usize,
+    /// Received (or already-recovered) source frames keyed by `frame_seq`.
+    known_sources: BTreeMap<u64, Vec<u8>>,
+    /// Pending repair packets waiting for enough rank to solve missing frames.
+    repairs: VecDeque<StoredRepair>,
+    pub frames_recovered: u64,
+}
+
+impl SlidingWindowFecDecoder {
+    pub fn new(max_history: usize) -> Self {
+        Self {
+            max_history: max_history.max(32),
+            known_sources: BTreeMap::new(),
+            repairs: VecDeque::with_capacity(32),
+            frames_recovered: 0,
+        }
+    }
+
+    /// Register a received source frame and attempt solving any pending repairs.
+    pub fn on_source_frame(&mut self, frame: &Frame) -> Result<Vec<Frame>> {
+        if self.known_sources.contains_key(&frame.frame_seq) {
+            return Ok(Vec::new());
+        }
+        let padded = pack_source_bytes(frame)?;
+        self.known_sources.insert(frame.frame_seq, padded);
+        self.prune();
+        if self.repairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.try_solve()
+    }
+
+    /// Register a received repair frame and immediately recover any solvable missing frames.
+    pub fn on_repair_frame(&mut self, repair_frame: &Frame) -> Result<Vec<Frame>> {
+        let pkt = RepairPacket::decode(repair_frame.payload.clone())?;
+        if pkt.member_mask == 0 {
+            return Ok(Vec::new());
+        }
+        self.repairs.push_back(StoredRepair {
+            base_seq: pkt.base_seq,
+            member_mask: pkt.member_mask,
+            seed: pkt.seed,
+            coded: pkt.coded_data.to_vec(),
+        });
+        while self.repairs.len() > self.max_history {
+            self.repairs.pop_front();
+        }
+        self.try_solve()
+    }
+
+    fn prune(&mut self) {
+        if self.known_sources.len() <= self.max_history {
+            return;
+        }
+        let excess = self.known_sources.len() - self.max_history;
+        let cutoff_keys: Vec<u64> = self.known_sources.keys().take(excess).copied().collect();
+        for k in cutoff_keys {
+            self.known_sources.remove(&k);
+        }
+        if let Some(&min_seq) = self.known_sources.keys().next() {
+            self.repairs.retain(|r| r.base_seq + 64 >= min_seq);
+        }
+    }
+
+    fn try_solve(&mut self) -> Result<Vec<Frame>> {
+        let mut recovered_frames = Vec::new();
+
+        loop {
+            let mut progress = false;
+
+            // Fast path first: solve any degree-1 repair immediately.
+            let mut drop_indices = Vec::new();
+            let mut solved_degree1: Vec<(u64, Vec<u8>)> = Vec::new();
+            for (idx, rep) in self.repairs.iter().enumerate() {
+                let mut missing = Vec::new();
+                for (off, seq) in rep.member_offsets() {
+                    if !self.known_sources.contains_key(&seq) {
+                        missing.push((off, seq));
+                    }
+                }
+                if missing.is_empty() {
+                    drop_indices.push(idx);
+                } else if missing.len() == 1 {
+                    let (miss_off, miss_seq) = missing[0];
+                    let mut rhs = rep.coded.clone();
+                    for (off, seq) in rep.member_offsets() {
+                        if seq == miss_seq {
+                            continue;
+                        }
+                        if let Some(src) = self.known_sources.get(&seq) {
+                            let c = fec_coeff(rep.seed, off);
+                            if rhs.len() < src.len() {
+                                rhs.resize(src.len(), 0);
+                            }
+                            for (dst, &b) in rhs.iter_mut().zip(src.iter()) {
+                                *dst ^= gf_mul(c, b);
+                            }
+                        }
+                    }
+                    let inv = gf_inv(fec_coeff(rep.seed, miss_off));
+                    for b in &mut rhs {
+                        *b = gf_mul(*b, inv);
+                    }
+                    solved_degree1.push((miss_seq, rhs));
+                    drop_indices.push(idx);
+                }
+            }
+            for &idx in drop_indices.iter().rev() {
+                self.repairs.remove(idx);
+            }
+            for (miss_seq, rhs) in solved_degree1 {
+                if !self.known_sources.contains_key(&miss_seq) {
+                    if let Some(frame) = self.extract_recovered(miss_seq, rhs)? {
+                        recovered_frames.push(frame);
+                        progress = true;
+                    }
+                }
+            }
+            if progress {
+                continue;
+            }
+
+            // General multi-erasure GF(2^8) Gaussian elimination for 2..=12 simultaneous burst losses.
+            let mut unknown_set: BTreeMap<u64, usize> = BTreeMap::new();
+            for rep in &self.repairs {
+                for (_, seq) in rep.member_offsets() {
+                    if !self.known_sources.contains_key(&seq) {
+                        let next_col = unknown_set.len();
+                        unknown_set.entry(seq).or_insert(next_col);
+                    }
+                }
+            }
+            let num_unknowns = unknown_set.len();
+            if num_unknowns >= 2 && num_unknowns <= 12 && self.repairs.len() >= num_unknowns {
+                let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(self.repairs.len());
+                let mut max_rhs_len = 0usize;
+                for rep in &self.repairs {
+                    let mut coeff_row = vec![0u8; num_unknowns];
+                    let mut rhs = rep.coded.clone();
+                    for (off, seq) in rep.member_offsets() {
+                        let c = fec_coeff(rep.seed, off);
+                        if let Some(src) = self.known_sources.get(&seq) {
+                            if rhs.len() < src.len() {
+                                rhs.resize(src.len(), 0);
+                            }
+                            for (dst, &b) in rhs.iter_mut().zip(src.iter()) {
+                                *dst ^= gf_mul(c, b);
+                            }
+                        } else if let Some(&col) = unknown_set.get(&seq) {
+                            coeff_row[col] = c;
+                        }
+                    }
+                    max_rhs_len = max_rhs_len.max(rhs.len());
+                    rows.push((coeff_row, rhs));
+                }
+                for (_, rhs) in &mut rows {
+                    rhs.resize(max_rhs_len, 0);
+                }
+
+                // Gauss-Jordan elimination over GF(2^8)
+                let num_rows = rows.len();
+                let mut pivot_row = 0usize;
+                for col in 0..num_unknowns {
+                    let Some(found) = (pivot_row..num_rows).find(|&r| rows[r].0[col] != 0) else {
+                        continue;
+                    };
+                    rows.swap(pivot_row, found);
+                    let inv = gf_inv(rows[pivot_row].0[col]);
+                    for c in &mut rows[pivot_row].0[col..] {
+                        *c = gf_mul(*c, inv);
+                    }
+                    for b in &mut rows[pivot_row].1 {
+                        *b = gf_mul(*b, inv);
+                    }
+                    for r in 0..num_rows {
+                        if r == pivot_row {
+                            continue;
+                        }
+                        let factor = rows[r].0[col];
+                        if factor == 0 {
+                            continue;
+                        }
+                        let (p_coeff, p_rhs) = rows[pivot_row].clone();
+                        for (dst, &src) in rows[r].0[col..].iter_mut().zip(p_coeff[col..].iter()) {
+                            *dst ^= gf_mul(factor, src);
+                        }
+                        for (dst, &src) in rows[r].1.iter_mut().zip(p_rhs.iter()) {
+                            *dst ^= gf_mul(factor, src);
+                        }
+                    }
+                    pivot_row += 1;
+                    if pivot_row == num_rows {
+                        break;
+                    }
+                }
+
+                // Extract any uniquely solved variable (row with exactly 1 non-zero coeff)
+                let col_to_seq: Vec<u64> = {
+                    let mut v = vec![0u64; num_unknowns];
+                    for (&seq, &col) in &unknown_set {
+                        v[col] = seq;
+                    }
+                    v
+                };
+                for (coeffs, rhs) in rows {
+                    let nonzeros: Vec<usize> = coeffs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(c, &val)| (val != 0).then_some(c))
+                        .collect();
+                    if nonzeros.len() == 1 {
+                        let col = nonzeros[0];
+                        let inv = gf_inv(coeffs[col]);
+                        let mut solved = rhs;
+                        if inv != 1 {
+                            for b in &mut solved {
+                                *b = gf_mul(*b, inv);
+                            }
+                        }
+                        let seq = col_to_seq[col];
+                        if !self.known_sources.contains_key(&seq) {
+                            if let Some(frame) = self.extract_recovered(seq, solved)? {
+                                recovered_frames.push(frame);
+                                progress = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !progress {
+                break;
+            }
+        }
+
+        self.prune();
+        Ok(recovered_frames)
+    }
+
+    fn extract_recovered(&mut self, seq: u64, raw: Vec<u8>) -> Result<Option<Frame>> {
+        if raw.len() < 6 {
+            return Ok(None);
+        }
+        let orig_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+        if orig_len == 0 || 6 + orig_len > raw.len() {
+            return Ok(None);
+        }
+        let expected_tag = &raw[2..6];
+        let payload_slice = &raw[6..6 + orig_len];
+        let actual_tag = blake3::hash(payload_slice);
+        if &actual_tag.as_bytes()[0..4] != expected_tag {
+            return Ok(None);
+        }
+        let frame_bytes = Bytes::copy_from_slice(payload_slice);
+        let frame = Frame::decode(frame_bytes)?;
+        if frame.frame_seq != seq {
+            return Ok(None);
+        }
+        self.known_sources.insert(seq, raw[..6 + orig_len].to_vec());
+        self.frames_recovered += 1;
+        Ok(Some(frame))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_source(seq: u64, payload: &[u8]) -> Frame {
+        Frame::new(
+            FrameType::StreamData,
+            Priority::P1,
+            99,
+            7,
+            seq,
+            seq as u32,
+            Bytes::copy_from_slice(payload),
+        )
+    }
+
+    #[test]
+    fn zero_overhead_on_clean_link() {
+        let mut enc = SlidingWindowFecEncoder::new(AdaptiveFecConfig::default());
+        let mut repair_seq = 10_000;
+        for seq in 1..=20 {
+            let f = make_source(seq, b"clean-link-payload");
+            let repairs = enc
+                .on_source_frame(&f, 0.002, &mut || {
+                    repair_seq += 1;
+                    repair_seq
+                })
+                .unwrap();
+            assert!(repairs.is_empty());
+        }
+        assert_eq!(enc.repair_frames_emitted, 0);
+    }
+
+    #[test]
+    fn recovers_3_packet_consecutive_burst_loss_variable_lengths() {
+        let mut enc = SlidingWindowFecEncoder::new(AdaptiveFecConfig {
+            window_size: 10,
+            ..Default::default()
+        });
+        let mut dec = SlidingWindowFecDecoder::new(64);
+        let mut repair_seq = 50_000;
+
+        let sources: Vec<Frame> = (1..=8)
+            .map(|seq| {
+                let len = 30 + (seq as usize * 73) % 400;
+                let data: Vec<u8> = (0..len).map(|i| ((i + seq as usize * 17) & 0xFF) as u8).collect();
+                make_source(seq, &data)
+            })
+            .collect();
+
+        for f in &sources {
+            let _ = enc
+                .on_source_frame(f, 0.0, &mut || {
+                    repair_seq += 1;
+                    repair_seq
+                })
+                .unwrap();
+        }
+        // Emit 3 distinct Cauchy repair packets over the window
+        let repairs = enc
+            .force_emit_repairs(99, Priority::P0, 3, &mut || {
+                repair_seq += 1;
+                repair_seq
+            })
+            .unwrap();
+
+        // Simulate severe evening-peak 3-packet consecutive burst loss (drop seq 3, 4, 5!)
+        let mut recovered = Vec::new();
+        for f in &sources {
+            if matches!(f.frame_seq, 3 | 4 | 5) {
+                continue;
+            }
+            recovered.extend(dec.on_source_frame(f).unwrap());
+        }
+        for r in &repairs {
+            recovered.extend(dec.on_repair_frame(r).unwrap());
+        }
+
+        recovered.sort_by_key(|f| f.frame_seq);
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(recovered[0], sources[2]);
+        assert_eq!(recovered[1], sources[3]);
+        assert_eq!(recovered[2], sources[4]);
+        assert_eq!(dec.frames_recovered, 3);
+    }
+}

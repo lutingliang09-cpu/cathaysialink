@@ -1,0 +1,29 @@
+[package]
+name = "loca-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loca-proto = { path = "../loca-proto" }
+loca-transport = { path = "../loca-transport" }
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+base64.workspace = true
+blake3.workspace = true
+qrcode.workspace = true
+socket2.workspace = true
+url.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5"

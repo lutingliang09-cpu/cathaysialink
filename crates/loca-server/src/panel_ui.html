@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LocaPanel · MCN 多国家跨境专线管理台</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #161f33;
+    --border: #243049;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --primary: #3b82f6;
+    --primary-hover: #2563eb;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #8b5cf6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .hidden { display: none !important; }
+  button {
+    cursor: pointer;
+    font-family: inherit;
+    border: none;
+    border-radius: 8px;
+    transition: all 0.15s ease;
+  }
+  input, select, textarea {
+    font-family: inherit;
+    background: #0f172a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    width: 100%;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--primary); }
+  .btn {
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #1e293b;
+    color: var(--text);
+    border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover { background: #293548; }
+  .btn-primary { background: var(--primary); color: #fff; border-color: transparent; }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-green { background: rgba(16,185,129,0.16); color: #34d399; border-color: rgba(16,185,129,0.35); }
+  .btn-green:hover { background: rgba(16,185,129,0.28); }
+  .btn-danger { background: rgba(239,68,68,0.14); color: #f87171; border-color: rgba(239,68,68,0.3); }
+  .btn-danger:hover { background: rgba(239,68,68,0.28); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+  /* Login screen */
+  #loginView {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: radial-gradient(circle at 20% 20%, rgba(59,130,246,0.15), transparent 45%),
+                radial-gradient(circle at 80% 80%, rgba(139,92,246,0.12), transparent 45%), var(--bg);
+  }
+  .login-card {
+    width: 100%;
+    max-width: 390px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 32px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .login-logo { font-size: 22px; font-weight: 800; margin-bottom: 6px; display: flex; align-items: center; gap: 10px; }
+  .login-sub { font-size: 13px; color: var(--muted); margin-bottom: 24px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 500; }
+
+  /* Main shell */
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; }
+  .badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .badge-green { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.3); }
+  .badge-amber { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.3); }
+  .badge-red { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.3); }
+  .badge-blue { background: rgba(59,130,246,0.16); color: #60a5fa; border: 1px solid rgba(59,130,246,0.3); }
+  .badge-gray { background: rgba(148,163,184,0.14); color: #94a3b8; border: 1px solid rgba(148,163,184,0.25); }
+
+  .nav-tabs { display: flex; gap: 8px; }
+  .nav-tab {
+    padding: 7px 14px;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .nav-tab.active { background: rgba(59,130,246,0.18); color: #60a5fa; }
+
+  main { max-width: 1320px; margin: 0 auto; padding: 22px 24px 60px; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .kpi-val { font-size: 22px; font-weight: 800; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .engine-bar {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .engine-pills { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .lines-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(365px, 1fr));
+    gap: 16px;
+  }
+  .line-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .line-card.expired { border-color: rgba(239,68,68,0.45); }
+  .line-card.expiring { border-color: rgba(245,158,11,0.5); }
+  .line-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .line-title { display: flex; align-items: center; gap: 10px; }
+  .line-flag { font-size: 28px; line-height: 1; }
+  .line-name { font-size: 16px; font-weight: 700; }
+  .line-meta { font-size: 12px; color: var(--muted); }
+  .progress-wrap { background: #0f172a; border-radius: 99px; height: 7px; overflow: hidden; margin-top: 5px; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #8b5cf6); border-radius: 99px; }
+  .progress-fill.warn { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+  .outbound-box {
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .line-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; border-top: 1px solid #1e293b; }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2,6,23,0.75);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    z-index: 50;
+  }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    width: 100%;
+    max-width: 580px;
+    max-height: 92vh;
+    overflow-y: auto;
+    padding: 24px;
+  }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+  .modal-title { font-size: 17px; font-weight: 700; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .chip {
+    background: #1e293b;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  .chip:hover { border-color: var(--primary); color: #60a5fa; }
+  .share-box {
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    margin-bottom: 12px;
+  }
+  .share-url {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    word-break: break-all;
+    color: #93c5fd;
+    background: #090e1a;
+    padding: 8px;
+    border-radius: 6px;
+    margin: 8px 0;
+    max-height: 76px;
+    overflow-y: auto;
+  }
+  .qr-wrap {
+    background: #fff;
+    padding: 10px;
+    border-radius: 10px;
+    display: inline-block;
+    margin-top: 8px;
+  }
+  .settings-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+  .settings-card h3 { font-size: 15px; margin-bottom: 14px; color: #93c5fd; }
+  #toast {
+    position: fixed;
+    bottom: 24px;
+    right: 24px;
+    background: #1e293b;
+    color: #fff;
+    border: 1px solid var(--primary);
+    padding: 11px 16px;
+    border-radius: 10px;
+    font-size: 13px;
+    z-index: 90;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  }
+</style>
+</head>
+<body>
+
+<div id="loginView">
+  <div class="login-card">
+    <div class="login-logo">⚡ LocaPanel <span class="badge badge-blue">v2.0 MCN</span></div>
+    <div class="login-sub">多国家跨境加速专线 · 统一编排 LocaProto + VLESS + Hysteria2</div>
+    <div class="field">
+      <label>管理员账号</label>
+      <input id="loginUser" value="admin" autocomplete="username" />
+    </div>
+    <div class="field">
+      <label>登录密码</label>
+      <input id="loginPass" type="password" placeholder="输入面板密码" autocomplete="current-password" />
+    </div>
+    <div id="loginErr" style="color:#f87171;font-size:12px;margin-bottom:10px;" class="hidden"></div>
+    <button class="btn btn-primary" style="width:100%;justify-content:center;padding:11px;" onclick="doLogin()">登录管理台</button>
+  </div>
+</div>
+
+<div id="appView" class="hidden">
+  <header>
+    <div class="brand">
+      ⚡ LocaPanel
+      <span class="badge badge-blue">MCN 多国专线 v2.0</span>
+      <span id="hdrHost" class="badge badge-gray"></span>
+    </div>
+    <div class="nav-tabs">
+      <button class="nav-tab active" id="tabLinesBtn" onclick="switchTab('lines')">🌍 国家线路卡片</button>
+      <button class="nav-tab" id="tabSettingsBtn" onclick="switchTab('settings')">⚙️ 节点与端口设置</button>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="btn btn-sm" onclick="refreshAll()">🔄 刷新</button>
+      <button class="btn btn-sm btn-danger" onclick="doLogout()">退出</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">国家线路总数 / 正常中</div>
+        <div class="kpi-val" id="kpiLines">- / -</div>
+        <div class="kpi-sub" id="kpiExpiring">到期预警检测中...</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">累计总流量（三协议合并）</div>
+        <div class="kpi-val" id="kpiTraffic">-</div>
+        <div class="kpi-sub" id="kpiSessions">LocaProto 实时在线会话: 0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">VPS CPU / 内存占用</div>
+        <div class="kpi-val" id="kpiSys">-</div>
+        <div class="kpi-sub" id="kpiUptime">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">UDP 端口跳跃状态</div>
+        <div class="kpi-val" style="font-size:15px;margin-top:4px;" id="kpiHop">-</div>
+        <div class="kpi-sub" id="kpiSyncErr">三核协同正常</div>
+      </div>
+    </div>
+
+    <div class="engine-bar">
+      <div class="engine-pills" id="enginePills"></div>
+      <div style="font-size:12px;color:var(--muted);">改任意国家的住宅代理 IP 后，该国 10~60 台采集电脑零重启热生效</div>
+    </div>
+
+    <!-- Tab 1: Country Lines -->
+    <div id="tabLines">
+      <div class="section-head">
+        <h2 style="font-size:17px;">国家/地区业务专线（每国独立到期 · 统一流量池 · 物理隔离住宅出站）</h2>
+        <button class="btn btn-primary" onclick="openLineModal(null)">➕ 新建国家线路</button>
+      </div>
+      <div class="lines-grid" id="linesGrid"></div>
+    </div>
+
+    <!-- Tab 2: Settings -->
+    <div id="tabSettings" class="hidden">
+      <div class="settings-card">
+        <h3>🌐 公网地址、伪装与 LocaProto v1.3 主通道</h3>
+        <div class="row2">
+          <div class="field"><label>VPS 公网 IP / 域名</label><input id="setPublicHost" /></div>
+          <div class="field"><label>节点名称前缀（对员工掩码显示）</label><input id="setNodeName" /></div>
+        </div>
+        <div class="row3">
+          <div class="field">
+            <label>伪装模式</label>
+            <select id="setCamoMode">
+              <option value="borrow_decoy">免域名借壳 (默认，BorrowDecoy)</option>
+              <option value="own_cert">自有域名真证书 (Cloudflare/ACME PEM)</option>
+            </select>
+          </div>
+          <div class="field"><label>借壳目标站 (Decoy SNI)</label><input id="setDecoyHost" /></div>
+          <div class="field"><label>目标带宽上限 (Mbps)</label><input id="setBw" type="number" /></div>
+        </div>
+        <div class="row3">
+          <div class="field"><label>自有域名（OwnCert 选填）</label><input id="setDomain" /></div>
+          <div class="field"><label>证书 fullchain.pem 路径</label><input id="setCertPath" /></div>
+          <div class="field"><label>私钥 privkey.pem 路径</label><input id="setKeyPath" /></div>
+        </div>
+        <div class="row2">
+          <div class="field"><label>LocaProto UDP 端口跳跃区间 (如 30000-39999)</label><input id="setLocaHop" /></div>
+          <div class="field"><label>自定义订阅外部 URL 前缀（选填，留空自动用公网IP）</label><input id="setSubBase" placeholder="例如 https://sub.yourdomain.com:20530" /></div>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <h3>📱 回家手机双协议编排（VLESS+XHTTP+REALITY & Hysteria2 端口跳跃）</h3>
+        <div class="row3">
+          <div class="field">
+            <label>启用 VLESS+XHTTP+REALITY (Xray)</label>
+            <select id="setVlessEn"><option value="true">启用</option><option value="false">停用</option></select>
+          </div>
+          <div class="field"><label>VLESS 监听 TCP 端口</label><input id="setVlessPort" type="number" /></div>
+          <div class="field"><label>REALITY 借壳 SNI</label><input id="setVlessSni" /></div>
+        </div>
+        <div class="row3">
+          <div class="field">
+            <label>启用 Hysteria2 (UDP 端口跳跃)</label>
+            <select id="setHy2En"><option value="true">启用</option><option value="false">停用</option></select>
+          </div>
+          <div class="field"><label>Hysteria2 主监听 UDP 端口</label><input id="setHy2Port" type="number" /></div>
+          <div class="field"><label>Hysteria2 端口跳跃区间 (如 40000-49999)</label><input id="setHy2Hop" /></div>
+        </div>
+        <div class="row2">
+          <div class="field"><label>Hysteria2 伪装 SNI</label><input id="setHy2Sni" /></div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <button class="btn btn-primary" onclick="saveSettings()">💾 保存并立即同步三套内核</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <h3>🔐 面板管理员账号与密码</h3>
+        <div class="row3">
+          <div class="field"><label>新用户名（留空保持不变）</label><input id="pwNewUser" placeholder="admin" /></div>
+          <div class="field"><label>新登录密码（至少 6 位）</label><input id="pwNewPass" type="password" /></div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <button class="btn btn-danger" onclick="changeAdminPassword()">修改管理员密码</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- Create / Edit Country Line Modal -->
+<div id="lineModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <div class="modal-title" id="lineModalTitle">新建国家线路</div>
+      <button class="btn btn-sm" onclick="closeLineModal()">✕</button>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">快捷国家预设：</div>
+    <div class="preset-chips">
+      <button class="chip" onclick="pickCountry('🇸🇦','沙特专线','SA')">🇸🇦 沙特</button>
+      <button class="chip" onclick="pickCountry('🇦🇪','迪拜专线','AE')">🇦🇪 迪拜</button>
+      <button class="chip" onclick="pickCountry('🇲🇦','摩洛哥专线','MA')">🇲🇦 摩洛哥</button>
+      <button class="chip" onclick="pickCountry('🇪🇬','埃及专线','EG')">🇪🇬 埃及</button>
+      <button class="chip" onclick="pickCountry('🇹🇷','土耳其专线','TR')">🇹🇷 土耳其</button>
+      <button class="chip" onclick="pickCountry('🇺🇸','美国专线','US')">🇺🇸 美国</button>
+      <button class="chip" onclick="pickCountry('🇬🇧','英国专线','GB')">🇬🇧 英国</button>
+      <button class="chip" onclick="pickCountry('🇮🇩','印尼专线','ID')">🇮🇩 印尼</button>
+      <button class="chip" onclick="pickCountry('🇸🇬','新加坡专线','SG')">🇸🇬 新加坡</button>
+    </div>
+
+    <div class="row3">
+      <div class="field"><label>国旗 Emoji</label><input id="fFlag" value="🇸🇦" /></div>
+      <div class="field"><label>线路名称</label><input id="fName" placeholder="如 沙特专线-A组" /></div>
+      <div class="field"><label>国家代码</label><input id="fCode" value="SA" /></div>
+    </div>
+
+    <div class="row2">
+      <div class="field">
+        <label>到期日期（留空 = 永不过期）</label>
+        <input id="fExpireDate" type="date" />
+        <div style="display:flex;gap:5px;margin-top:6px;">
+          <button class="chip" onclick="setExpireDays(7)">+7天</button>
+          <button class="chip" onclick="setExpireDays(30)">+30天</button>
+          <button class="chip" onclick="setExpireDays(90)">+90天</button>
+          <button class="chip" onclick="document.getElementById('fExpireDate').value=''">永不过期</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>月度总流量配额 (GB，0 = 不限制)</label>
+        <input id="fQuotaGb" type="number" min="0" value="500" />
+        <div style="display:flex;gap:5px;margin-top:6px;">
+          <button class="chip" onclick="document.getElementById('fQuotaGb').value=0">不限</button>
+          <button class="chip" onclick="document.getElementById('fQuotaGb').value=200">200GB</button>
+          <button class="chip" onclick="document.getElementById('fQuotaGb').value=500">500GB</button>
+          <button class="chip" onclick="document.getElementById('fQuotaGb').value=1024">1TB</button>
+        </div>
+      </div>
+    </div>
+
+    <div style="border-top:1px solid var(--border);margin:10px 0 12px;padding-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-size:13px;font-weight:700;color:#93c5fd;">🏠 该国专属静态住宅 / 双 ISP 出站（绝不串号）</span>
+        <button class="btn btn-sm btn-green" onclick="testDraftOutbound()">🔍 测试真实出口 IP</button>
+      </div>
+      <div class="row3">
+        <div class="field">
+          <label>出站方式</label>
+          <select id="fOutMode" onchange="toggleOutFields()">
+            <option value="direct">VPS 直出</option>
+            <option value="socks5">静态住宅 SOCKS5</option>
+            <option value="http">静态住宅 HTTP</option>
+          </select>
+        </div>
+        <div class="field out-field"><label>住宅代理 IP / 域名</label><input id="fOutHost" placeholder="1.2.3.4" /></div>
+        <div class="field out-field"><label>端口</label><input id="fOutPort" type="number" value="1080" /></div>
+      </div>
+      <div class="row2 out-field">
+        <div class="field"><label>代理用户名（选填）</label><input id="fOutUser" /></div>
+        <div class="field"><label>代理密码（选填）</label><input id="fOutPass" /></div>
+      </div>
+      <div id="draftTestMsg" style="font-size:12px;margin-top:2px;"></div>
+    </div>
+
+    <div class="field"><label>备注（如负责小团队/机器编号）</label><input id="fNote" placeholder="如：沙特主播邀约 10 台 PC + 6 台 iPhone" /></div>
+
+    <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;">
+      <button class="btn" onclick="closeLineModal()">取消</button>
+      <button class="btn btn-primary" onclick="saveLine()">保存并立即生效</button>
+    </div>
+  </div>
+</div>
+
+<!-- Share / QR Modal -->
+<div id="shareModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <div class="modal-title" id="shareModalTitle">导出订阅与二维码</div>
+      <button class="btn btn-sm" onclick="document.getElementById('shareModal').classList.add('hidden')">✕</button>
+    </div>
+
+    <div class="share-box">
+      <div style="font-weight:700;font-size:13px;color:#60a5fa;">💻 电脑端「团队订阅链接」（发给该国 10~60 台 LocaProxy 桌面端）</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">自动包含 LocaProto 主线 + VLESS/Hy2 故障热备，对员工隐藏底层 IP 与住宅密码，到期/改 IP 自动热同步</div>
+      <div class="share-url" id="shDesktopSub"></div>
+      <button class="btn btn-sm btn-primary" onclick="copyText('shDesktopSub')">复制电脑端订阅链接</button>
+    </div>
+
+    <div class="share-box">
+      <div style="font-weight:700;font-size:13px;color:#34d399;">📱 回家手机 Shadowrocket 订阅（VLESS-XHTTP-REALITY + Hy2 端口跳跃）</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">员工带 iPhone 回家用 Shadowrocket 扫下方二维码订阅，共享同一到期时间、流量池与同一住宅出口 IP</div>
+      <div class="share-url" id="shSrSub"></div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button class="btn btn-sm btn-green" onclick="copyText('shSrSub')">复制 Shadowrocket 订阅</button>
+        <button class="btn btn-sm" onclick="showQrFor('shSrSub')">显示订阅二维码</button>
+      </div>
+      <div id="qrContainer" class="hidden" style="text-align:center;margin-top:10px;">
+        <div class="qr-wrap" id="qrSvgHost"></div>
+        <div id="qrLabel" style="font-size:11.5px;color:var(--muted);margin-top:5px;"></div>
+      </div>
+    </div>
+
+    <div class="share-box">
+      <div style="font-weight:700;font-size:13px;color:#c084fc;">🔗 单协议独立节点链接（调试 / 手动导入备用）</div>
+      <div style="margin-top:8px;font-size:12px;color:var(--muted);">LocaProto 主协议 (`loca://`)</div>
+      <div class="share-url" id="shLocaUri"></div>
+      <button class="btn btn-sm" onclick="copyText('shLocaUri')">复制 loca://</button>
+
+      <div style="margin-top:10px;font-size:12px;color:var(--muted);">VLESS + XHTTP + REALITY (`vless://`)</div>
+      <div class="share-url" id="shVlessUri"></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-sm" onclick="copyText('shVlessUri')">复制 vless://</button>
+        <button class="btn btn-sm" onclick="showQrFor('shVlessUri')">VLESS 二维码</button>
+      </div>
+
+      <div style="margin-top:10px;font-size:12px;color:var(--muted);">Hysteria2 端口跳跃 (`hysteria2://`)</div>
+      <div class="share-url" id="shHy2Uri"></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-sm" onclick="copyText('shHy2Uri')">复制 hysteria2://</button>
+        <button class="btn btn-sm" onclick="showQrFor('shHy2Uri')">Hy2 二维码</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script>
+const BASE = "__PANEL_BASE__";
+const API = BASE + "/api";
+let allLines = [];
+let editingLineId = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(window._tTimer);
+  window._tTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+function fmtBytes(b) {
+  if (!b) return "0 B";
+  const units = ["B","KB","MB","GB","TB"];
+  let i = 0, v = b;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i >= 2 ? 2 : 0) + " " + units[i];
+}
+
+function fmtDate(ts) {
+  if (!ts) return "永不过期";
+  const d = new Date(ts * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(API + path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  if (res.status === 401 && path !== '/login') {
+    showLogin();
+    throw new Error('unauthorized');
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(txt || ('HTTP ' + res.status));
+  }
+  return res.json();
+}
+
+function showLogin() {
+  document.getElementById('loginView').classList.remove('hidden');
+  document.getElementById('appView').classList.add('hidden');
+}
+
+function showApp() {
+  document.getElementById('loginView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+}
+
+async function doLogin() {
+  const username = document.getElementById('loginUser').value.trim();
+  const password = document.getElementById('loginPass').value;
+  const errEl = document.getElementById('loginErr');
+  errEl.classList.add('hidden');
+  try {
+    await apiFetch('/login', { method: 'POST', body: JSON.stringify({ username, password }) });
+    showApp();
+    refreshAll();
+  } catch (e) {
+    errEl.textContent = "登录失败，请检查账号密码";
+    errEl.classList.remove('hidden');
+  }
+}
+
+async function doLogout() {
+  await apiFetch('/logout', { method: 'POST' }).catch(() => {});
+  showLogin();
+}
+
+function switchTab(tab) {
+  document.getElementById('tabLines').classList.toggle('hidden', tab !== 'lines');
+  document.getElementById('tabSettings').classList.toggle('hidden', tab !== 'settings');
+  document.getElementById('tabLinesBtn').classList.toggle('active', tab === 'lines');
+  document.getElementById('tabSettingsBtn').classList.toggle('active', tab === 'settings');
+  if (tab === 'settings') loadSettings();
+}
+
+async function refreshAll() {
+  try {
+    const [ov, lines] = await Promise.all([apiFetch('/overview'), apiFetch('/lines')]);
+    allLines = lines;
+    renderOverview(ov);
+    renderLines(lines);
+  } catch (e) {
+    if (e.message !== 'unauthorized') toast("刷新失败: " + e.message);
+  }
+}
+
+function renderOverview(ov) {
+  document.getElementById('hdrHost').textContent = ov.public_host;
+  document.getElementById('kpiLines').textContent = `${ov.active_lines} / ${ov.total_lines}`;
+  document.getElementById('kpiExpiring').innerHTML =
+    (ov.expiring_soon_lines > 0 ? `<span style="color:#fbbf24;">⚠️ ${ov.expiring_soon_lines} 条 3 天内到期</span> · ` : '') +
+    (ov.expired_or_over_quota > 0 ? `<span style="color:#f87171;">${ov.expired_or_over_quota} 条已停/超限</span>` : '全部线路状态良好');
+  document.getElementById('kpiTraffic').textContent = fmtBytes(ov.total_used_bytes);
+  document.getElementById('kpiSessions').textContent = `LocaProto 实时在线会话: ${ov.active_loca_sessions}`;
+  document.getElementById('kpiSys').textContent = `${ov.system.cpu_pct.toFixed(0)}% · ${ov.system.mem_used_mb}/${ov.system.mem_total_mb} MB`;
+  const days = Math.floor(ov.system.uptime_secs / 86400);
+  const hrs = Math.floor((ov.system.uptime_secs % 86400) / 3600);
+  document.getElementById('kpiUptime').textContent = `运行 ${days}天${hrs}小时 · 负载 ${ov.system.load_avg}`;
+  document.getElementById('kpiHop').textContent = ov.engines.port_hopping_status || "未配置";
+  document.getElementById('kpiSyncErr').textContent = ov.engines.last_sync_error || "三核协同运行正常";
+
+  const pills = [];
+  pills.push(`<span class="badge badge-green">⚡ LocaProto v1.3 · TCP/UDP :${ov.loca_tcp_port}</span>`);
+  if (ov.engines.xray_running) {
+    pills.push(`<span class="badge badge-green">🛡️ Xray VLESS+XHTTP+REALITY · TCP :${ov.vless_port}</span>`);
+  } else {
+    pills.push(`<span class="badge ${ov.engines.xray_installed ? 'badge-amber' : 'badge-gray'}">Xray ${ov.engines.xray_installed ? '已停用' : '未安装'}</span>`);
+  }
+  if (ov.engines.hy2_running) {
+    pills.push(`<span class="badge badge-green">🚀 Hysteria2 端口跳跃 · UDP :${ov.hy2_port}</span>`);
+  } else {
+    pills.push(`<span class="badge ${ov.engines.hy2_installed ? 'badge-amber' : 'badge-gray'}">Hysteria2 ${ov.engines.hy2_installed ? '已停用' : '未安装'}</span>`);
+  }
+  document.getElementById('enginePills').innerHTML = pills.join('');
+}
+
+function renderLines(lines) {
+  const grid = document.getElementById('linesGrid');
+  if (!lines.length) {
+    grid.innerHTML = `<div style="color:var(--muted);padding:30px;">暂无国家线路，点击右上角「新建国家线路」开始配置（如沙特、迪拜、摩洛哥）。</div>`;
+    return;
+  }
+  grid.innerHTML = lines.map(l => {
+    const used = (l.used_up_bytes || 0) + (l.used_down_bytes || 0);
+    const pct = l.quota_bytes > 0 ? Math.min(100, (used / l.quota_bytes) * 100) : 0;
+    const stMap = {
+      active: ['badge-green', '运行中'],
+      expired: ['badge-red', '已到期'],
+      quota_exceeded: ['badge-red', '流量耗尽'],
+      disabled: ['badge-gray', '已停用']
+    };
+    const [bCls, bTxt] = stMap[l.status] || ['badge-gray', l.status];
+    const soon = l.status === 'active' && l.remaining_days !== null && l.remaining_days <= 3;
+    const cardCls = l.status === 'expired' || l.status === 'quota_exceeded' ? 'expired' : (soon ? 'expiring' : '');
+    const expStr = l.expires_at ? `${fmtDate(l.expires_at)} (${l.remaining_days >= 0 ? '剩 ' + l.remaining_days + ' 天' : '已过期'})` : '永不过期';
+    const outDesc = l.outbound && l.outbound.enabled && l.outbound.host
+      ? `${l.outbound.protocol.toUpperCase()}://${l.outbound.host}:${l.outbound.port}`
+      : 'VPS 直出 (未绑定住宅代理)';
+
+    return `
+      <div class="line-card ${cardCls}">
+        <div class="line-head">
+          <div class="line-title">
+            <div class="line-flag">${l.flag || '🌐'}</div>
+            <div>
+              <div class="line-name">${esc(l.name)} <span style="font-size:11px;color:var(--muted);font-weight:500;">${esc(l.country_code)} · ${esc(l.id)}</span></div>
+              <div class="line-meta">到期: <strong style="color:${soon ? '#fbbf24' : 'var(--text)'}">${expStr}</strong> · 在线会话: ${l.live_sessions}</div>
+            </div>
+          </div>
+          <span class="badge ${bCls}">${bTxt}</span>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span>三协议共用流量：<strong>${fmtBytes(used)}</strong> ${l.quota_bytes > 0 ? '/ ' + fmtBytes(l.quota_bytes) : '(不限量)'}</span>
+            <span style="color:var(--muted);">↑${fmtBytes(l.used_up_bytes)} ↓${fmtBytes(l.used_down_bytes)}</span>
+          </div>
+          <div class="progress-wrap"><div class="progress-fill ${pct > 85 ? 'warn' : ''}" style="width:${l.quota_bytes > 0 ? pct : 12}%"></div></div>
+        </div>
+
+        <div class="outbound-box">
+          <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <span style="color:var(--muted);">出站：</span><strong>${esc(outDesc)}</strong>
+          </div>
+          <button class="btn btn-sm btn-green" onclick="testLineOutbound('${l.id}', this)">测活</button>
+        </div>
+        ${l.note ? `<div style="font-size:12px;color:var(--muted);">📝 ${esc(l.note)}</div>` : ''}
+
+        <div class="line-actions">
+          <button class="btn btn-sm btn-primary" onclick="openShareModal('${l.id}')">📲 订阅 / 二维码</button>
+          <button class="btn btn-sm" onclick="openLineModal('${l.id}')">✏️ 编辑</button>
+          <button class="btn btn-sm" onclick="toggleLine('${l.id}', ${!l.enabled})">${l.enabled ? '⏸ 停用' : '▶️ 启用'}</button>
+          <button class="btn btn-sm" onclick="resetTraffic('${l.id}')">🧹 清零流量</button>
+          <button class="btn btn-sm btn-danger" onclick="deleteLine('${l.id}')">🗑️</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function pickCountry(flag, name, code) {
+  document.getElementById('fFlag').value = flag;
+  document.getElementById('fName').value = name;
+  document.getElementById('fCode').value = code;
+}
+
+function setExpireDays(days) {
+  const d = new Date(Date.now() + days * 86400 * 1000);
+  document.getElementById('fExpireDate').value = d.toISOString().slice(0, 10);
+}
+
+function toggleOutFields() {
+  const direct = document.getElementById('fOutMode').value === 'direct';
+  document.querySelectorAll('.out-field').forEach(el => el.classList.toggle('hidden', direct));
+}
+
+function openLineModal(id) {
+  editingLineId = id;
+  document.getElementById('draftTestMsg').textContent = '';
+  if (!id) {
+    document.getElementById('lineModalTitle').textContent = '新建国家/地区专线';
+    document.getElementById('fFlag').value = '🇸🇦';
+    document.getElementById('fName').value = '';
+    document.getElementById('fCode').value = 'SA';
+    setExpireDays(30);
+    document.getElementById('fQuotaGb').value = 500;
+    document.getElementById('fOutMode').value = 'socks5';
+    document.getElementById('fOutHost').value = '';
+    document.getElementById('fOutPort').value = 1080;
+    document.getElementById('fOutUser').value = '';
+    document.getElementById('fOutPass').value = '';
+    document.getElementById('fNote').value = '';
+  } else {
+    const l = allLines.find(x => x.id === id);
+    if (!l) return;
+    document.getElementById('lineModalTitle').textContent = `编辑线路：${l.flag} ${l.name}`;
+    document.getElementById('fFlag').value = l.flag || '🌐';
+    document.getElementById('fName').value = l.name;
+    document.getElementById('fCode').value = l.country_code;
+    document.getElementById('fExpireDate').value = l.expires_at ? fmtDate(l.expires_at) : '';
+    document.getElementById('fQuotaGb').value = l.quota_bytes ? Math.round(l.quota_bytes / (1024*1024*1024)) : 0;
+    const mode = (l.outbound && l.outbound.enabled) ? (l.outbound.protocol || 'socks5') : 'direct';
+    document.getElementById('fOutMode').value = mode;
+    document.getElementById('fOutHost').value = l.outbound?.host || '';
+    document.getElementById('fOutPort').value = l.outbound?.port || 1080;
+    document.getElementById('fOutUser').value = l.outbound?.username || '';
+    document.getElementById('fOutPass').value = l.outbound?.password || '';
+    document.getElementById('fNote').value = l.note || '';
+  }
+  toggleOutFields();
+  document.getElementById('lineModal').classList.remove('hidden');
+}
+
+function closeLineModal() {
+  document.getElementById('lineModal').classList.add('hidden');
+}
+
+function readOutboundDraft() {
+  const mode = document.getElementById('fOutMode').value;
+  return {
+    enabled: mode !== 'direct',
+    protocol: mode === 'direct' ? 'socks5' : mode,
+    host: document.getElementById('fOutHost').value.trim(),
+    port: parseInt(document.getElementById('fOutPort').value, 10) || 1080,
+    username: document.getElementById('fOutUser').value.trim() || null,
+    password: document.getElementById('fOutPass').value.trim() || null,
+  };
+}
+
+async function testDraftOutbound() {
+  const msgEl = document.getElementById('draftTestMsg');
+  msgEl.style.color = '#94a3b8';
+  msgEl.textContent = '正在探测出站连通性与真实出口 IP...';
+  try {
+    const r = await apiFetch('/test-outbound-draft', {
+      method: 'POST',
+      body: JSON.stringify(readOutboundDraft())
+    });
+    msgEl.style.color = r.ok ? '#34d399' : '#f87171';
+    msgEl.textContent = (r.ok ? '✅ ' : '❌ ') + r.message;
+  } catch (e) {
+    msgEl.style.color = '#f87171';
+    msgEl.textContent = '测试出错: ' + e.message;
+  }
+}
+
+async function testLineOutbound(id, btn) {
+  const old = btn.textContent;
+  btn.textContent = '测活中...';
+  try {
+    const r = await apiFetch(`/lines/${id}/test-outbound`, { method: 'POST' });
+    toast((r.ok ? '✅ ' : '❌ ') + r.message);
+  } catch (e) {
+    toast('测活失败: ' + e.message);
+  } finally {
+    btn.textContent = old;
+  }
+}
+
+async function saveLine() {
+  const name = document.getElementById('fName').value.trim();
+  if (!name) return toast('请填写线路名称');
+  const expStr = document.getElementById('fExpireDate').value;
+  const expires_at = expStr ? Math.floor(new Date(expStr + 'T23:59:59Z').getTime() / 1000) : null;
+  const quotaGb = parseFloat(document.getElementById('fQuotaGb').value) || 0;
+  const payload = {
+    name,
+    flag: document.getElementById('fFlag').value.trim() || '🌐',
+    country_code: document.getElementById('fCode').value.trim() || 'GL',
+    expires_at,
+    quota_bytes: Math.floor(quotaGb * 1024 * 1024 * 1024),
+    outbound: readOutboundDraft(),
+    note: document.getElementById('fNote').value.trim()
+  };
+  try {
+    if (editingLineId) {
+      await apiFetch(`/lines/${editingLineId}`, { method: 'PUT', body: JSON.stringify(payload) });
+      toast('线路已更新并热生效至全部内核与客户端');
+    } else {
+      await apiFetch('/lines', { method: 'POST', body: JSON.stringify(payload) });
+      toast('新国家线路已创建，三套协议已就绪');
+    }
+    closeLineModal();
+    refreshAll();
+  } catch (e) {
+    toast('保存失败: ' + e.message);
+  }
+}
+
+async function toggleLine(id, enabled) {
+  const l = allLines.find(x => x.id === id);
+  if (!l) return;
+  await apiFetch(`/lines/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: l.name, flag: l.flag, country_code: l.country_code,
+      enabled, expires_at: l.expires_at, quota_bytes: l.quota_bytes,
+      outbound: l.outbound, note: l.note
+    })
+  });
+  toast(enabled ? '线路已启用' : '线路已停用并断开在线会话');
+  refreshAll();
+}
+
+async function resetTraffic(id) {
+  if (!confirm('确认将该国家线路的累计流量清零？')) return;
+  await apiFetch(`/lines/${id}/reset-traffic`, { method: 'POST' });
+  toast('流量已清零');
+  refreshAll();
+}
+
+async function deleteLine(id) {
+  if (!confirm('确认永久删除该国家线路？对应电脑与手机将立即断开！')) return;
+  await apiFetch(`/lines/${id}`, { method: 'DELETE' });
+  toast('线路已删除');
+  refreshAll();
+}
+
+async function openShareModal(id) {
+  try {
+    const s = await apiFetch(`/lines/${id}/share`);
+    document.getElementById('shareModalTitle').textContent = `📲 ${s.flag} ${s.name} · 订阅与二维码`;
+    document.getElementById('shDesktopSub').textContent = s.desktop_sub_url;
+    document.getElementById('shSrSub').textContent = s.shadowrocket_sub_url;
+    document.getElementById('shLocaUri').textContent = s.loca_uri;
+    document.getElementById('shVlessUri').textContent = s.vless_uri || '(未启用 VLESS 或未安装 Xray)';
+    document.getElementById('shHy2Uri').textContent = s.hy2_uri || '(未启用 Hysteria2)';
+    document.getElementById('qrContainer').classList.add('hidden');
+    document.getElementById('shareModal').classList.remove('hidden');
+    // Auto-show Shadowrocket subscription QR for instant phone scan
+    showQrFor('shSrSub');
+  } catch (e) {
+    toast('获取分享链接失败: ' + e.message);
+  }
+}
+
+async function showQrFor(elId) {
+  const text = document.getElementById(elId).textContent.trim();
+  if (!text || text.startsWith('(')) return toast('当前链接不可用');
+  const res = await fetch(API + '/qr?text=' + encodeURIComponent(text), { credentials: 'same-origin' });
+  const svg = await res.text();
+  document.getElementById('qrSvgHost').innerHTML = svg;
+  document.getElementById('qrLabel').textContent = elId === 'shSrSub' ? 'Shadowrocket 扫码一键订阅（自动同步到期与多协议）' : '单节点二维码';
+  document.getElementById('qrContainer').classList.remove('hidden');
+}
+
+function copyText(elId) {
+  const txt = document.getElementById(elId).textContent.trim();
+  if (!txt || txt.startsWith('(')) return toast('无内容可复制');
+  navigator.clipboard?.writeText(txt).then(() => toast('已复制到剪贴板')).catch(() => {
+    const ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    toast('已复制到剪贴板');
+  });
+}
+
+function fmtRange(r) { return Array.isArray(r) && r.length === 2 ? `${r[0]}-${r[1]}` : ''; }
+function parseRange(str) {
+  const m = str.trim().match(/^(\d+)\s*-\s*(\d+)$/);
+  return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : null;
+}
+
+async function loadSettings() {
+  const s = await apiFetch('/settings');
+  document.getElementById('setPublicHost').value = s.public_host || '';
+  document.getElementById('setSubBase').value = s.sub_base_url || '';
+  document.getElementById('setNodeName').value = s.server.node_name || '';
+  document.getElementById('setCamoMode').value = s.server.camo_mode || 'borrow_decoy';
+  document.getElementById('setDecoyHost').value = s.server.decoy_host || '';
+  document.getElementById('setBw').value = s.server.target_bandwidth_mbps || 200;
+  document.getElementById('setDomain').value = s.server.domain || '';
+  document.getElementById('setCertPath').value = s.server.cert_path || '';
+  document.getElementById('setKeyPath').value = s.server.key_path || '';
+  document.getElementById('setLocaHop').value = fmtRange(s.server.loca_udp_hop_range);
+  document.getElementById('setVlessEn').value = String(s.server.vless_enabled);
+  document.getElementById('setVlessPort').value = s.server.vless_port;
+  document.getElementById('setVlessSni').value = s.server.vless_sni;
+  document.getElementById('setHy2En').value = String(s.server.hy2_enabled);
+  document.getElementById('setHy2Port').value = s.server.hy2_port;
+  document.getElementById('setHy2Hop').value = fmtRange(s.server.hy2_hop_range);
+  document.getElementById('setHy2Sni').value = s.server.hy2_sni;
+}
+
+async function saveSettings() {
+  const payload = {
+    public_host: document.getElementById('setPublicHost').value.trim(),
+    sub_base_url: document.getElementById('setSubBase').value.trim(),
+    node_name: document.getElementById('setNodeName').value.trim(),
+    camo_mode: document.getElementById('setCamoMode').value,
+    decoy_host: document.getElementById('setDecoyHost').value.trim(),
+    target_bandwidth_mbps: parseInt(document.getElementById('setBw').value, 10) || 200,
+    domain: document.getElementById('setDomain').value.trim() || null,
+    cert_path: document.getElementById('setCertPath').value.trim() || null,
+    key_path: document.getElementById('setKeyPath').value.trim() || null,
+    loca_udp_hop_range: parseRange(document.getElementById('setLocaHop').value),
+    vless_enabled: document.getElementById('setVlessEn').value === 'true',
+    vless_port: parseInt(document.getElementById('setVlessPort').value, 10) || 8443,
+    vless_sni: document.getElementById('setVlessSni').value.trim(),
+    hy2_enabled: document.getElementById('setHy2En').value === 'true',
+    hy2_port: parseInt(document.getElementById('setHy2Port').value, 10) || 8443,
+    hy2_hop_range: parseRange(document.getElementById('setHy2Hop').value),
+    hy2_sni: document.getElementById('setHy2Sni').value.trim(),
+  };
+  await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(payload) });
+  toast('全局设置已保存，三协议内核与端口跳跃已同步！');
+  refreshAll();
+}
+
+async function changeAdminPassword() {
+  const new_username = document.getElementById('pwNewUser').value.trim() || null;
+  const new_password = document.getElementById('pwNewPass').value;
+  if (new_password.length < 6) return toast('新密码至少 6 位');
+  await apiFetch('/admin-password', { method: 'POST', body: JSON.stringify({ new_username, new_password }) });
+  document.getElementById('pwNewPass').value = '';
+  toast('管理员密码已更新');
+}
+
+document.getElementById('loginPass').addEventListener('keydown', e => {
+  if (e.key === 'Enter') doLogin();
+});
+
+// Boot check
+apiFetch('/me').then(() => {
+  showApp();
+  refreshAll();
+  setInterval(refreshAll, 10000);
+}).catch(() => showLogin());
+</script>
+</body>
+</html>

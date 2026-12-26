@@ -1,0 +1,1916 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, Notify};
+
+use crate::carrier::{Carrier, CarrierKind, CarrierMetrics};
+use crate::config::{EngineMode, ProtocolTuning};
+use crate::error::{ProtoError, Result};
+use crate::fec::{SlidingWindowFecDecoder, SlidingWindowFecEncoder};
+use crate::frame::{
+    AckPayload, Frame, FrameFlags, FrameType, OpenStreamPayload, PingPayload, PongPayload,
+    TargetAddr, TargetKind, MAX_PAYLOAD_LEN,
+};
+use crate::priority::{classify_traffic, Priority, PriorityQueue};
+use crate::reorder::StreamReorderBuffer;
+use crate::scheduler::{CarrierPool, SchedulerConfig};
+
+const PER_STREAM_REORDER_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MB cap per stream (absorbs 1.2s ECMP jitter at 220Mbps cleanly!)
+const TX_QUEUE_MAX_FRAMES: usize = 768; // Compact P2 user-space queue (~920 KB) prevents multi-second tail bloat!
+const MAX_TCP_INFLIGHT_TRACKED: usize = 16_384; // Tracks ~19.6 MB (~700ms at 220 Mbps) for surgical ECMP tail-hedging!
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    Client,
+    Server,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionTelemetry {
+    pub session_id: u64,
+    pub active_engine: String,
+    pub udp_failover_active: bool,
+    pub failover_count: u64,
+    pub tx_bytes_total: u64,
+    pub rx_bytes_total: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub p0_latency_ms: f64,
+    pub avg_rtt_ms: f64,
+    pub jitter_ms: f64,
+    pub packet_loss_pct: f64,
+    pub fec_recovered_frames: u64,
+    pub fec_emitted_frames: u64,
+    pub hedged_frames: u64,
+    pub active_streams: usize,
+    pub p0_frames_sent: u64,
+    pub p1_frames_sent: u64,
+    pub p2_frames_sent: u64,
+    pub carriers: Vec<CarrierMetrics>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocaDatagram {
+    pub stream_id: u32,
+    pub target: TargetAddr,
+    pub payload: Bytes,
+}
+
+struct InflightEntry {
+    frame: Frame,
+    carrier_id: u32,
+    carrier_kind: CarrierKind,
+    sent_at: Instant,
+    last_retx_at: Instant,
+    hedged: bool,
+    retries: u8,
+}
+
+struct InflightState {
+    map: HashMap<u64, InflightEntry>,
+    tcp_order: VecDeque<u64>,
+    udp_count: usize,
+}
+
+impl InflightState {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(2048),
+            tcp_order: VecDeque::with_capacity(MAX_TCP_INFLIGHT_TRACKED + 64),
+            udp_count: 0,
+        }
+    }
+
+    fn insert(&mut self, seq: u64, entry: InflightEntry) -> Option<(u32, u64)> {
+        let mut evicted = None;
+        if entry.carrier_kind == CarrierKind::TurboUdp {
+            self.udp_count += 1;
+        } else {
+            self.tcp_order.push_back(seq);
+            while self.tcp_order.len() > MAX_TCP_INFLIGHT_TRACKED {
+                if let Some(old_seq) = self.tcp_order.pop_front() {
+                    if let Some(old) = self.map.remove(&old_seq) {
+                        if old.carrier_kind == CarrierKind::TurboUdp {
+                            self.udp_count = self.udp_count.saturating_sub(1);
+                        }
+                        evicted = Some((old.carrier_id, old.frame.encoded_len() as u64));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(prev) = self.map.insert(seq, entry) {
+            if prev.carrier_kind == CarrierKind::TurboUdp {
+                self.udp_count = self.udp_count.saturating_sub(1);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, seq: u64) -> Option<InflightEntry> {
+        let e = self.map.remove(&seq)?;
+        if e.carrier_kind == CarrierKind::TurboUdp {
+            self.udp_count = self.udp_count.saturating_sub(1);
+        }
+        Some(e)
+    }
+
+    fn reassign_carrier(&mut self, seq: u64, new_cid: u32, new_kind: CarrierKind) {
+        if let Some(e) = self.map.get_mut(&seq) {
+            if e.carrier_kind != new_kind {
+                if e.carrier_kind == CarrierKind::TurboUdp {
+                    self.udp_count = self.udp_count.saturating_sub(1);
+                }
+                if new_kind == CarrierKind::TurboUdp {
+                    self.udp_count += 1;
+                }
+            }
+            e.carrier_id = new_cid;
+            e.carrier_kind = new_kind;
+        }
+    }
+}
+
+struct StreamState {
+    /// Async mutex guarantees `reorder.push()` + `rx_tx.send()` execute atomically in exact
+    /// `stream_seq` order even when 4+ parallel TCP/UDP carrier RX tasks deliver chunks simultaneously!
+    reorder: tokio::sync::Mutex<StreamReorderBuffer>,
+    /// Wrapped in `Option` so closing/FIN immediately drops the sender -> instant clean EOF on `LocaStream`!
+    rx_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
+    closed: AtomicBool,
+    tx_stream_seq: AtomicU32,
+    tx_bytes_transferred: AtomicU64,
+    target_port: u16,
+    host_hint: Option<String>,
+}
+
+impl StreamState {
+    fn close_rx(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.rx_tx.lock().take();
+    }
+
+    fn rx_sender(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.rx_tx.lock().clone()
+    }
+}
+
+/// Incoming accepted TCP stream delivered to the server (or peer).
+pub struct IncomingStream {
+    pub target: TargetAddr,
+    pub stream: LocaStream,
+}
+
+/// Exact compressed-interval SACK tracker (QUIC RFC 9000 style).
+/// Stores contiguous received spans `[start..=end]` in a `BTreeMap<start, end>`, so even
+/// 100,000 received frames after 1 missing packet consume only 16 bytes — and NEVER falsely
+/// advances `cumulative_seq` past a missing frame!
+struct AckTracker {
+    cumulative_seq: u64,
+    largest_seq: u64,
+    /// Disjoint merged intervals `(start -> end)` strictly `> cumulative_seq + 1`.
+    intervals: BTreeMap<u64, u64>,
+    pending_count: u32,
+}
+
+impl AckTracker {
+    fn new() -> Self {
+        Self {
+            cumulative_seq: 0,
+            largest_seq: 0,
+            intervals: BTreeMap::new(),
+            pending_count: 0,
+        }
+    }
+
+    fn record(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.largest_seq {
+            self.largest_seq = seq;
+        }
+        if seq <= self.cumulative_seq {
+            self.pending_count += 1;
+            return;
+        }
+
+        if seq == self.cumulative_seq + 1 {
+            self.cumulative_seq = seq;
+            // Absorb any immediately adjacent interval `[cumulative+1 ..= end]`
+            while let Some((&next_s, &next_e)) = self.intervals.iter().next() {
+                if next_s <= self.cumulative_seq + 1 {
+                    self.intervals.remove(&next_s);
+                    if next_e > self.cumulative_seq {
+                        self.cumulative_seq = next_e;
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.pending_count += 1;
+            return;
+        }
+
+        // Insert `seq` into disjoint merged interval map in O(log R)
+        let mut new_start = seq;
+        let mut new_end = seq;
+
+        // Check predecessor interval (`start <= seq`)
+        if let Some((&prev_s, &prev_e)) = self.intervals.range(..=seq).next_back() {
+            if prev_e >= seq {
+                // Already recorded
+                self.pending_count += 1;
+                return;
+            }
+            if prev_e + 1 == seq {
+                new_start = prev_s;
+                self.intervals.remove(&prev_s);
+            }
+        }
+
+        // Merge with successor interval (`start == seq + 1`)
+        if let Some(&next_e) = self.intervals.get(&(seq + 1)) {
+            self.intervals.remove(&(seq + 1));
+            new_end = next_e;
+        }
+
+        self.intervals.insert(new_start, new_end);
+
+        // Hard OOM bound only on number of *disjoint gaps* (thousands of gaps, never falsely advancing cumulative_seq!)
+        while self.intervals.len() > 2048 {
+            if let Some((&last_s, _)) = self.intervals.iter().next_back() {
+                self.intervals.remove(&last_s);
+            } else {
+                break;
+            }
+        }
+        self.pending_count += 1;
+    }
+
+    fn take_if_ready(&mut self, force: bool, carrier_id: u32) -> Option<AckPayload> {
+        if self.largest_seq == 0 || (!force && self.pending_count < 24) {
+            return None;
+        }
+        self.pending_count = 0;
+
+        let mut ranges: Vec<(u64, u64)> = self
+            .intervals
+            .iter()
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        // Keep oldest 80 gap edges + newest 50 ranges (130 delta-compressed ranges fit in ~1074B!)
+        // so the leading cumulative edge ALWAYS drains without starving middle gaps!
+        if ranges.len() > AckPayload::MAX_ENCODED_RANGES {
+            let tail = ranges.split_off(ranges.len() - 50);
+            ranges.truncate(AckPayload::MAX_ENCODED_RANGES - 50);
+            ranges.extend(tail);
+        }
+
+        Some(AckPayload {
+            cumulative_acked_seq: self.cumulative_seq,
+            largest_acked_seq: self.largest_seq,
+            carrier_id,
+            rx_loss_ppm: 0,
+            rx_goodput_bps: 0,
+            ranges,
+        })
+    }
+}
+
+struct RateMeter {
+    last_ts: Instant,
+    last_tx: u64,
+    last_rx: u64,
+    tx_bps: u64,
+    rx_bps: u64,
+}
+
+impl RateMeter {
+    fn new() -> Self {
+        Self {
+            last_ts: Instant::now(),
+            last_tx: 0,
+            last_rx: 0,
+            tx_bps: 0,
+            rx_bps: 0,
+        }
+    }
+
+    fn sample(&mut self, cur_tx: u64, cur_rx: u64) -> (u64, u64) {
+        let dt = self.last_ts.elapsed().as_secs_f64();
+        if dt >= 0.4 {
+            let dtx = cur_tx.saturating_sub(self.last_tx);
+            let drx = cur_rx.saturating_sub(self.last_rx);
+            self.tx_bps = (dtx as f64 / dt) as u64;
+            self.rx_bps = (drx as f64 / dt) as u64;
+            self.last_tx = cur_tx;
+            self.last_rx = cur_rx;
+            self.last_ts = Instant::now();
+        }
+        (self.tx_bps, self.rx_bps)
+    }
+}
+
+struct CarrierTx {
+    /// Dedicated control lane (`Ack`, `Ping`, `Pong`) — NEVER starved or dropped by ARQ retransmit bursts!
+    ctrl: mpsc::Sender<Frame>,
+    /// High-priority lane (P0 API/control + P1 WebSocket + ARQ retransmits) — strictly preempts P2
+    hi: mpsc::Sender<Frame>,
+    /// Low-priority lane (P2 bulk live video) — sized for coalesced 14KB TCP records / paced UDP headroom
+    lo: mpsc::Sender<Frame>,
+}
+
+struct SessionInner {
+    session_id: u64,
+    _role: SessionRole,
+    pool: Arc<CarrierPool>,
+    tuning: Mutex<ProtocolTuning>,
+    tx_queue: Mutex<PriorityQueue<Frame>>,
+    tx_notify: Notify,
+    tx_space_notify: Notify,
+    tx_carrier_ready: Notify,
+    tx_space_wakers: Mutex<Vec<Waker>>,
+    next_frame_seq: AtomicU64,
+    next_stream_id: AtomicU32,
+    streams: DashMap<u32, Arc<StreamState>>,
+    /// Frames arriving over a faster carrier milliseconds before `OpenStream` arrives on another carrier.
+    early_frames: DashMap<u32, Vec<Frame>>,
+    inflight: Mutex<InflightState>,
+    udp_inflight_approx: AtomicUsize,
+    fec_encoder: Mutex<SlidingWindowFecEncoder>,
+    fec_decoder: Mutex<SlidingWindowFecDecoder>,
+    ack_tracker: Mutex<AckTracker>,
+    incoming_streams_tx: mpsc::Sender<IncomingStream>,
+    incoming_datagrams_tx: mpsc::Sender<LocaDatagram>,
+    closed: AtomicBool,
+
+    /// Per-carrier dual-lane TX queues: parallel N-way striping + zero P2-induced P0 bufferbloat!
+    carrier_tx: DashMap<u32, CarrierTx>,
+    has_received_ack: AtomicBool,
+    // Telemetry counters
+    tx_bytes_total: AtomicU64,
+    rx_bytes_total: AtomicU64,
+    hedged_frames: AtomicU64,
+    total_data_frames_sent: AtomicU64,
+    p0_frames_sent: AtomicU64,
+    p1_frames_sent: AtomicU64,
+    p2_frames_sent: AtomicU64,
+    p0_rtt_samples: Mutex<VecDeque<f64>>,
+    rate_meter: Mutex<RateMeter>,
+    next_ping_id: AtomicU64,
+}
+
+/// Core LocaProto v1 Microkernel Session.
+/// Shared symmetrically by Client and Server.
+#[derive(Clone)]
+pub struct LocaSession {
+    inner: Arc<SessionInner>,
+}
+
+impl LocaSession {
+    pub fn new(
+        session_id: u64,
+        role: SessionRole,
+        tuning: ProtocolTuning,
+    ) -> (
+        Self,
+        mpsc::Receiver<IncomingStream>,
+        mpsc::Receiver<LocaDatagram>,
+    ) {
+        let sched_cfg = SchedulerConfig {
+            mode: tuning.engine_mode,
+            congestion: tuning.congestion.clone(),
+            dead_timeout_ms: 3_000,
+            tail_hedging: tuning.tail_hedging,
+            max_hedge_ratio: 0.05,
+        };
+        let pool = Arc::new(CarrierPool::new(sched_cfg));
+        let (inc_stream_tx, inc_stream_rx) = mpsc::channel(256);
+        let (inc_dgram_tx, inc_dgram_rx) = mpsc::channel(512);
+
+        let initial_stream_id = match role {
+            SessionRole::Client => 1,
+            SessionRole::Server => 2,
+        };
+
+        let inner = Arc::new(SessionInner {
+            session_id,
+            _role: role,
+            pool,
+            fec_encoder: Mutex::new(SlidingWindowFecEncoder::new(tuning.fec.clone())),
+            fec_decoder: Mutex::new(SlidingWindowFecDecoder::new(256)),
+            tuning: Mutex::new(tuning),
+            tx_queue: Mutex::new(PriorityQueue::new(TX_QUEUE_MAX_FRAMES)),
+            tx_notify: Notify::new(),
+            tx_space_notify: Notify::new(),
+            tx_carrier_ready: Notify::new(),
+            tx_space_wakers: Mutex::new(Vec::with_capacity(16)),
+            next_frame_seq: AtomicU64::new(1),
+            next_stream_id: AtomicU32::new(initial_stream_id),
+            streams: DashMap::new(),
+            early_frames: DashMap::new(),
+            inflight: Mutex::new(InflightState::new()),
+            udp_inflight_approx: AtomicUsize::new(0),
+            ack_tracker: Mutex::new(AckTracker::new()),
+            incoming_streams_tx: inc_stream_tx,
+            incoming_datagrams_tx: inc_dgram_tx,
+            closed: AtomicBool::new(false),
+            carrier_tx: DashMap::new(),
+            has_received_ack: AtomicBool::new(false),
+            tx_bytes_total: AtomicU64::new(0),
+            rx_bytes_total: AtomicU64::new(0),
+            hedged_frames: AtomicU64::new(0),
+            total_data_frames_sent: AtomicU64::new(0),
+            p0_frames_sent: AtomicU64::new(0),
+            p1_frames_sent: AtomicU64::new(0),
+            p2_frames_sent: AtomicU64::new(0),
+            p0_rtt_samples: Mutex::new(VecDeque::with_capacity(32)),
+            rate_meter: Mutex::new(RateMeter::new()),
+            next_ping_id: AtomicU64::new(1),
+        });
+
+        let session = Self { inner };
+        session.spawn_background_loops();
+        (session, inc_stream_rx, inc_dgram_rx)
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.inner.session_id
+    }
+
+    pub fn pool(&self) -> &Arc<CarrierPool> {
+        &self.inner.pool
+    }
+
+    /// Cleanly detach/kill a carrier and immediately rescue all its unacked frames onto healthy carriers.
+    pub fn kill_carrier(&self, carrier_id: u32) {
+        self.inner.carrier_tx.remove(&carrier_id);
+        self.inner.pool.mark_dead(carrier_id);
+        self.rescue_carrier_inflight(carrier_id);
+    }
+
+    pub fn set_engine_mode(&self, mode: EngineMode) {
+        self.inner.tuning.lock().engine_mode = mode;
+        self.inner.pool.set_mode(mode);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.carrier_tx.clear();
+        for r in self.inner.streams.iter() {
+            r.value().close_rx();
+        }
+        self.inner.tx_notify.notify_waiters();
+        self.inner.tx_space_notify.notify_waiters();
+        self.inner.tx_carrier_ready.notify_waiters();
+        self.wake_tx_writers();
+        for (_, _, c) in self.inner.pool.all_alive_carriers() {
+            c.close();
+        }
+    }
+
+    fn wake_tx_writers(&self) {
+        self.inner.tx_space_notify.notify_one();
+        let wakers: Vec<Waker> = {
+            let mut g = self.inner.tx_space_wakers.lock();
+            if g.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *g)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn max_udp_inflight(&self) -> usize {
+        let target_bps = self.inner.tuning.lock().congestion.target_bps;
+        // ~200ms BDP inflight window (512..=2400 frames = 0.6..2.9 MB) keeps SACK gap count compact!
+        ((target_bps as f64 * 0.20) / MAX_PAYLOAD_LEN as f64).clamp(512.0, 2400.0) as usize
+    }
+
+    fn is_carrier_ready_for(&self, cid: u32, kind: CarrierKind, prio: Priority) -> bool {
+        let Some(entry) = self.inner.carrier_tx.get(&cid) else {
+            return false;
+        };
+        if prio == Priority::P2 {
+            if entry.lo.capacity() == 0 {
+                return false;
+            }
+            if kind == CarrierKind::TurboUdp
+                && self.inner.udp_inflight_approx.load(Ordering::Relaxed) >= self.max_udp_inflight()
+            {
+                return false;
+            }
+            true
+        } else {
+            entry.hi.capacity() > 0
+        }
+    }
+
+    fn has_ready_p2_carrier(&self) -> bool {
+        self.inner
+            .pool
+            .pick_carrier_where(Priority::P2, MAX_PAYLOAD_LEN as u64, None, |cid, k| {
+                self.is_carrier_ready_for(cid, k, Priority::P2)
+            })
+            .is_some()
+    }
+
+    /// Attach a physical transport carrier (TurboUDP, StealthTCP, or benchmark carrier)
+    /// into this session's pool with dedicated biased dual-lane TX (with 14KB TCP record coalescing)
+    /// and RX loops (parallel N-way striping + zero P2 video bufferbloat on P0 TikTok scraping APIs!).
+    pub fn attach_carrier(&self, carrier: Arc<dyn Carrier>) {
+        let carrier_id = carrier.id();
+        let carrier_kind = carrier.kind();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(64);
+        let (hi_tx, mut hi_rx) = mpsc::channel::<Frame>(256);
+        // UDP gets 64-frame pacing headroom; TCP gets 32-frame coalescing buffer (~38KB = 12-frame 14KB TLS batches!)
+        let lo_cap = if carrier_kind == CarrierKind::TurboUdp { 64 } else { 32 };
+        let (lo_tx, mut lo_rx) = mpsc::channel::<Frame>(lo_cap);
+        self.inner.carrier_tx.insert(
+            carrier_id,
+            CarrierTx {
+                ctrl: ctrl_tx,
+                hi: hi_tx,
+                lo: lo_tx,
+            },
+        );
+        self.inner.pool.add_carrier(carrier.clone());
+        self.inner.tx_carrier_ready.notify_one();
+
+        // Dedicated per-carrier biased priority TX writer task (ctrl > hi > lo)
+        let sess_tx = self.clone();
+        let c_tx = carrier.clone();
+        tokio::spawn(async move {
+            let mut batch: Vec<Frame> = Vec::with_capacity(14);
+            loop {
+                if sess_tx.is_closed() {
+                    break;
+                }
+                let next_frame = tokio::select! {
+                    biased;
+                    Some(f) = ctrl_rx.recv() => Some(f),
+                    Some(f) = hi_rx.recv() => Some(f),
+                    Some(f) = lo_rx.recv() => {
+                        sess_tx.inner.tx_carrier_ready.notify_one();
+                        Some(f)
+                    }
+                    else => None,
+                };
+                let Some(frame) = next_frame else {
+                    break;
+                };
+
+                if carrier_kind == CarrierKind::StealthTcp {
+                    // Non-blocking opportunistic coalescing: packs up to 12 queued frames (~14.4 KB)
+                    // into ONE TLS 1.3 record & ONE syscall; sends immediately with 0ms delay if alone!
+                    batch.clear();
+                    let mut batch_bytes = frame.encoded_len();
+                    batch.push(frame);
+                    while batch.len() < 12 && batch_bytes < 14_400 {
+                        if let Ok(f) = ctrl_rx.try_recv() {
+                            batch_bytes += f.encoded_len();
+                            batch.push(f);
+                        } else if let Ok(f) = hi_rx.try_recv() {
+                            batch_bytes += f.encoded_len();
+                            batch.push(f);
+                        } else if let Ok(f) = lo_rx.try_recv() {
+                            sess_tx.inner.tx_carrier_ready.notify_one();
+                            batch_bytes += f.encoded_len();
+                            batch.push(f);
+                        } else {
+                            break;
+                        }
+                    }
+                    if c_tx.send_frames(&batch).await.is_err() {
+                        sess_tx.kill_carrier(carrier_id);
+                        break;
+                    }
+                } else if c_tx.send_frame(frame).await.is_err() {
+                    sess_tx.kill_carrier(carrier_id);
+                    break;
+                }
+            }
+        });
+
+        let session = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if session.is_closed() {
+                    break;
+                }
+                match carrier.recv_frame().await {
+                    Ok(frame) => {
+                        session.on_incoming_frame(carrier_id, carrier_kind, frame).await;
+                    }
+                    Err(_) => {
+                        session.kill_carrier(carrier_id);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Open a new logical TCP proxy stream to `target`.
+    pub async fn open_tcp_stream(&self, target: TargetAddr) -> Result<LocaStream> {
+        if self.is_closed() {
+            return Err(ProtoError::SessionClosed);
+        }
+        let stream_id = self.inner.next_stream_id.fetch_add(2, Ordering::Relaxed);
+        let (rx_tx, rx_rx) = mpsc::channel(1024);
+        let host_hint = match &target {
+            TargetAddr::Domain(d, _) => Some(d.clone()),
+            _ => None,
+        };
+        let state = Arc::new(StreamState {
+            reorder: tokio::sync::Mutex::new(StreamReorderBuffer::new(PER_STREAM_REORDER_MAX_BYTES)),
+            rx_tx: Mutex::new(Some(rx_tx)),
+            closed: AtomicBool::new(false),
+            tx_stream_seq: AtomicU32::new(0),
+            tx_bytes_transferred: AtomicU64::new(0),
+            target_port: target.port(),
+            host_hint,
+        });
+        self.inner.streams.insert(stream_id, state.clone());
+
+        let open_payload = OpenStreamPayload {
+            kind: TargetKind::Tcp,
+            target,
+            initial_data: Bytes::new(),
+        }
+        .encode()?;
+        let frame_seq = self.alloc_frame_seq();
+        let frame = Frame::new(
+            FrameType::OpenStream,
+            Priority::P0,
+            self.inner.session_id,
+            stream_id,
+            frame_seq,
+            0,
+            open_payload,
+        );
+        self.enqueue_frame(frame).await?;
+
+        Ok(LocaStream {
+            session: self.clone(),
+            stream_id,
+            state,
+            rx_rx,
+            read_buf: Bytes::new(),
+        })
+    }
+
+    /// Send a UDP datagram through the unified micro-frame engine (P1 priority).
+    pub async fn send_datagram(&self, stream_id: u32, target: TargetAddr, payload: Bytes) -> Result<()> {
+        if self.is_closed() {
+            return Err(ProtoError::SessionClosed);
+        }
+        let open_like = OpenStreamPayload {
+            kind: TargetKind::Udp,
+            target,
+            initial_data: payload,
+        }
+        .encode()?;
+        let frame_seq = self.alloc_frame_seq();
+        let frame = Frame::new(
+            FrameType::Datagram,
+            Priority::P1,
+            self.inner.session_id,
+            stream_id,
+            frame_seq,
+            0,
+            open_like,
+        );
+        self.enqueue_frame(frame).await
+    }
+
+    pub fn telemetry(&self) -> SessionTelemetry {
+        let snap = self.inner.pool.snapshot();
+        let tx_total = self.inner.tx_bytes_total.load(Ordering::Relaxed);
+        let rx_total = self.inner.rx_bytes_total.load(Ordering::Relaxed);
+        let (tx_bps, rx_bps) = self.inner.rate_meter.lock().sample(tx_total, rx_total);
+
+        let alive: Vec<&CarrierMetrics> = snap
+            .carriers
+            .iter()
+            .filter(|c| c.health != crate::carrier::CarrierHealth::Dead)
+            .collect();
+        let (avg_rtt, jitter, loss) = if alive.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let n = alive.len() as f64;
+            let r = alive.iter().map(|c| c.srtt_ms).sum::<f64>() / n;
+            let j = alive.iter().map(|c| c.jitter_ms).sum::<f64>() / n;
+            let l = alive.iter().map(|c| c.loss_rate).sum::<f64>() / n;
+            (r, j, l * 100.0)
+        };
+
+        let p0_lat = {
+            let s = self.inner.p0_rtt_samples.lock();
+            if s.is_empty() {
+                avg_rtt
+            } else {
+                s.iter().sum::<f64>() / s.len() as f64
+            }
+        };
+
+        let fec_rec = self.inner.fec_decoder.lock().frames_recovered;
+        let fec_emit = self.inner.fec_encoder.lock().repair_frames_emitted;
+
+        SessionTelemetry {
+            session_id: self.inner.session_id,
+            active_engine: snap.active_engine,
+            udp_failover_active: snap.udp_failover_active,
+            failover_count: snap.failover_count,
+            tx_bytes_total: tx_total,
+            rx_bytes_total: rx_total,
+            tx_bps,
+            rx_bps,
+            p0_latency_ms: p0_lat,
+            avg_rtt_ms: avg_rtt,
+            jitter_ms: jitter,
+            packet_loss_pct: loss,
+            fec_recovered_frames: fec_rec,
+            fec_emitted_frames: fec_emit,
+            hedged_frames: self.inner.hedged_frames.load(Ordering::Relaxed),
+            active_streams: self.inner.streams.len(),
+            p0_frames_sent: self.inner.p0_frames_sent.load(Ordering::Relaxed),
+            p1_frames_sent: self.inner.p1_frames_sent.load(Ordering::Relaxed),
+            p2_frames_sent: self.inner.p2_frames_sent.load(Ordering::Relaxed),
+            carriers: snap.carriers,
+        }
+    }
+
+    fn alloc_frame_seq(&self) -> u64 {
+        self.inner.next_frame_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn enqueue_frame(&self, frame: Frame) -> Result<()> {
+        let mut pending = Some(frame);
+        loop {
+            if self.is_closed() {
+                return Err(ProtoError::SessionClosed);
+            }
+            let f = pending.take().unwrap();
+            let prio = f.priority;
+            let push_res = self.inner.tx_queue.lock().push(prio, f);
+            match push_res {
+                Ok(()) => {
+                    self.inner.tx_notify.notify_one();
+                    return Ok(());
+                }
+                Err(returned) => {
+                    pending = Some(returned);
+                    // Bounded backpressure instead of OOM
+                    self.inner.tx_space_notify.notified().await;
+                }
+            }
+        }
+    }
+
+    fn enqueue_frame_nonblocking(&self, frame: Frame) {
+        let prio = frame.priority;
+        if self.inner.tx_queue.lock().push(prio, frame).is_ok() {
+            self.inner.tx_notify.notify_one();
+        }
+    }
+
+    fn spawn_background_loops(&self) {
+        // 1. Strict Priority Zero-Stall TX Dispatcher loop:
+        //    - P0/P1 ALWAYS dispatch immediately (never blocked behind saturated P2 carriers!)
+        //    - P2 ONLY pops when an eligible carrier has free queue/BDP headroom, preventing
+        //      any single stalled ECMP TCP stripe from blocking parallel fast stripes!
+        let s_tx = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if s_tx.is_closed() {
+                    break;
+                }
+                // Fast path 1: High-priority P0 / P1 frames strictly preempt everything
+                let hi_next = s_tx.inner.tx_queue.lock().pop_hi();
+                if let Some((prio, frame)) = hi_next {
+                    s_tx.wake_tx_writers();
+                    s_tx.dispatch_outbound_frame(prio, frame).await;
+                    continue;
+                }
+                // Fast path 2: P2 bulk frames pop ONLY when at least one eligible carrier is ready
+                if s_tx.has_ready_p2_carrier() {
+                    let next = s_tx.inner.tx_queue.lock().pop();
+                    if let Some((prio, frame)) = next {
+                        s_tx.wake_tx_writers();
+                        s_tx.dispatch_outbound_frame(prio, frame).await;
+                        continue;
+                    }
+                    // Queue is completely empty: wait for new outbound frame
+                    s_tx.inner.tx_notify.notified().await;
+                } else {
+                    // Check if queue is actually empty so we don't spin on 8ms timer when idle
+                    if s_tx.inner.tx_queue.lock().is_empty() {
+                        s_tx.inner.tx_notify.notified().await;
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = s_tx.inner.tx_notify.notified() => {}
+                        _ = s_tx.inner.tx_carrier_ready.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(8)) => {}
+                    }
+                }
+            }
+        });
+
+        // 2. 20ms Maintenance Loop: Tail-Chunk Hedging, ARQ Rescue, Dead-Carrier Eviction, ACK flush
+        let s_maint = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let mut ping_ticks: u32 = 0;
+            loop {
+                tick.tick().await;
+                if s_maint.is_closed() {
+                    break;
+                }
+                // Evict silent/dead carriers (3s timeout) and rescue their inflight frames
+                let dead_ids = s_maint.inner.pool.tick_health();
+                for id in dead_ids {
+                    s_maint.rescue_carrier_inflight(id);
+                }
+                s_maint.inner.pool.remove_dead();
+
+                // Tail-Chunk Hedging + Selective ARQ rescue for stalled/lost frames
+                s_maint.run_hedging_and_arq().await;
+
+                // Flush any pending ACKs every 40ms
+                ping_ticks = ping_ticks.wrapping_add(1);
+                if ping_ticks % 2 == 0 {
+                    s_maint.flush_ack(true).await;
+                }
+                // Send carrier latency/goodput probe Ping every 500ms
+                if ping_ticks % 25 == 0 {
+                    s_maint.send_carrier_pings().await;
+                }
+            }
+        });
+    }
+
+    async fn dispatch_outbound_frame(&self, prio: Priority, frame: Frame) {
+        let encoded_len = frame.encoded_len() as u64;
+        // Prefer ready carrier (lo/hi queue has free capacity -> zero cross-stripe HoL stall!)
+        let picked = self
+            .inner
+            .pool
+            .pick_carrier_where(prio, encoded_len, None, |cid, k| {
+                self.is_carrier_ready_for(cid, k, prio)
+            })
+            .or_else(|| {
+                // For P0/P1 control/API frames, always fall back to best alive carrier even if busy
+                (prio != Priority::P2)
+                    .then(|| self.inner.pool.pick_carrier(prio, encoded_len, None))
+                    .flatten()
+            });
+        let Some((carrier_id, kind, _carrier, measured_loss)) = picked else {
+            // No ready/healthy carrier right now: re-queue cleanly without blocking P0
+            self.enqueue_frame_nonblocking(frame);
+            if self.inner.pool.all_alive_carriers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            return;
+        };
+
+        let is_reliable_tracked = matches!(
+            frame.frame_type,
+            FrameType::OpenStream | FrameType::StreamData | FrameType::CloseStream
+        );
+
+        match prio {
+            Priority::P0 => {
+                self.inner.p0_frames_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Priority::P1 => {
+                self.inner.p1_frames_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Priority::P2 => {
+                self.inner.p2_frames_sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let now = Instant::now();
+        if is_reliable_tracked {
+            self.inner
+                .total_data_frames_sent
+                .fetch_add(1, Ordering::Relaxed);
+            let evicted = {
+                let mut inf = self.inner.inflight.lock();
+                let ev = inf.insert(
+                    frame.frame_seq,
+                    InflightEntry {
+                        frame: frame.clone(),
+                        carrier_id,
+                        carrier_kind: kind,
+                        sent_at: now,
+                        last_retx_at: now,
+                        hedged: false,
+                        retries: 0,
+                    },
+                );
+                self.inner
+                    .udp_inflight_approx
+                    .store(inf.udp_count, Ordering::Relaxed);
+                ev
+            };
+            if let Some((ev_cid, ev_len)) = evicted {
+                self.inner.pool.release_inflight(ev_cid, ev_len);
+            }
+        }
+
+        // Sliding-Window FEC only on TurboUDP:
+        // Use measured loss; before the first RTT ACK arrives, use lean 6% warmup
+        // (matched to real Unicom 94% 1-pkt loss histogram -> 0-RTT recovery without burst bloat!)
+        let repairs = if is_reliable_tracked && kind == CarrierKind::TurboUdp {
+            let effective_loss = if self.inner.has_received_ack.load(Ordering::Relaxed) {
+                measured_loss as f32
+            } else {
+                0.06
+            };
+            let mut enc = self.inner.fec_encoder.lock();
+            enc.on_source_frame(&frame, effective_loss, &mut || 0)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // On unreliable TurboUDP, proactively double-send tiny OpenStream control frames
+        // (under 100 bytes) so new connections don't stall an extra 180ms RTT under loss!
+        let proactive_open_dup =
+            frame.frame_type == FrameType::OpenStream && kind == CarrierKind::TurboUdp;
+        let open_dup_frame = proactive_open_dup.then(|| {
+            let mut f = frame.clone();
+            f.flags = f.flags.with(FrameFlags::HEDGE);
+            f
+        });
+
+        self.inner
+            .pool
+            .record_tx_tracked(carrier_id, encoded_len, is_reliable_tracked);
+        self.inner
+            .tx_bytes_total
+            .fetch_add(encoded_len, Ordering::Relaxed);
+
+        if !self.send_via_carrier_queue(carrier_id, frame).await {
+            self.kill_carrier(carrier_id);
+            return;
+        }
+        if let Some(dup) = open_dup_frame {
+            let _ = self.send_via_carrier_queue(carrier_id, dup).await;
+        }
+
+        for rep in repairs {
+            let rlen = rep.encoded_len() as u64;
+            self.inner.pool.record_tx_tracked(carrier_id, rlen, false);
+            self.inner.tx_bytes_total.fetch_add(rlen, Ordering::Relaxed);
+            let _ = self.send_via_carrier_queue(carrier_id, rep).await;
+        }
+    }
+
+    async fn send_via_carrier_queue(&self, carrier_id: u32, frame: Frame) -> bool {
+        let tx_opt = self.inner.carrier_tx.get(&carrier_id).map(|r| {
+            if frame.priority == Priority::P2 {
+                r.value().lo.clone()
+            } else {
+                r.value().hi.clone()
+            }
+        });
+        let Some(tx) = tx_opt else {
+            return false;
+        };
+        match tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(f)) => tx.send(f).await.is_ok(),
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Non-blocking control frame send (`Ack`, `Ping`, `Pong`) onto dedicated `ctrl` lane:
+    /// NEVER blocked or dropped by ARQ retransmit bursts on `hi` or bulk traffic on `lo`!
+    fn send_control_frame_fast(&self, carrier_id: u32, frame: Frame) -> bool {
+        let Some(r) = self.inner.carrier_tx.get(&carrier_id) else {
+            return false;
+        };
+        let _ = r.value().ctrl.try_send(frame);
+        true
+    }
+
+    fn rescue_carrier_inflight(&self, dead_carrier_id: u32) {
+        let to_rescue: Vec<Frame> = {
+            let mut inf = self.inner.inflight.lock();
+            let keys: Vec<u64> = inf
+                .map
+                .iter()
+                .filter(|(_, e)| e.carrier_id == dead_carrier_id)
+                .map(|(&k, _)| k)
+                .collect();
+            let mut frames = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(e) = inf.remove(k) {
+                    self.inner
+                        .pool
+                        .record_loss(dead_carrier_id, e.frame.encoded_len() as u64);
+                    frames.push(e.frame);
+                }
+            }
+            self.inner
+                .udp_inflight_approx
+                .store(inf.udp_count, Ordering::Relaxed);
+            frames
+        };
+        self.inner.tx_carrier_ready.notify_one();
+        for mut f in to_rescue {
+            f.priority = Priority::P0; // Re-inject lost/orphaned frames at top priority
+            self.enqueue_frame_nonblocking(f);
+        }
+    }
+
+    async fn run_hedging_and_arq(&self) {
+        let now = Instant::now();
+        let fastest_srtt = self.inner.pool.fastest_srtt_ms().clamp(20.0, 400.0);
+        let hedge_threshold = Duration::from_millis((fastest_srtt * 1.45).max(80.0) as u64);
+        let arq_timeout = Duration::from_millis((fastest_srtt * 1.65).max(110.0) as u64);
+
+        let hedging_enabled = self.inner.tuning.lock().tail_hedging;
+        let total_sent = self.inner.total_data_frames_sent.load(Ordering::Relaxed).max(1);
+        let hedged_so_far = self.inner.hedged_frames.load(Ordering::Relaxed);
+        let hedge_budget_ok = (hedged_so_far as f64 / total_sent as f64) < 0.08;
+
+        let mut to_hedge: Vec<(u32, Frame)> = Vec::new();
+        let mut to_retransmit: Vec<(u32, u64, Frame)> = Vec::new();
+
+        {
+            let mut inf = self.inner.inflight.lock();
+            // Sort candidate seqs ascending so oldest blocking gaps are ALWAYS rescued first!
+            let mut seqs: Vec<u64> = inf.map.keys().copied().collect();
+            seqs.sort_unstable();
+
+            for seq in seqs {
+                let Some(entry) = inf.map.get_mut(&seq) else {
+                    continue;
+                };
+                let age = now.saturating_duration_since(entry.last_retx_at);
+
+                if entry.carrier_kind == CarrierKind::TurboUdp {
+                    // Selective ARQ rescue for unreliable UDP datagrams (never drop stream chunks!)
+                    let effective_timeout = if entry.retries == 0 {
+                        arq_timeout
+                    } else {
+                        arq_timeout.min(Duration::from_millis(260))
+                    };
+                    if age >= effective_timeout {
+                        let old_cid = entry.carrier_id;
+                        let len = entry.frame.encoded_len() as u64;
+                        entry.last_retx_at = now;
+                        entry.retries = entry.retries.saturating_add(1);
+                        to_retransmit.push((old_cid, len, entry.frame.clone()));
+                        if to_retransmit.len() >= 96 {
+                            break;
+                        }
+                    }
+                } else if hedging_enabled
+                    && hedge_budget_ok
+                    && !entry.hedged
+                    && age >= hedge_threshold
+                    && entry.carrier_kind == CarrierKind::StealthTcp
+                {
+                    // Reliable TCP carriers NEVER trigger same-carrier ARQ (avoids TCP-over-TCP amplification);
+                    // they only perform 1 bounded tail-chunk hedge onto a DIFFERENT faster carrier!
+                    entry.hedged = true;
+                    let mut cloned = entry.frame.clone();
+                    cloned.flags = cloned.flags.with(FrameFlags::HEDGE);
+                    to_hedge.push((entry.carrier_id, cloned));
+                    if to_hedge.len() >= 32 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (slow_cid, mut frame) in to_hedge {
+            let len = frame.encoded_len() as u64;
+            frame.priority = Priority::P0;
+            if let Some((alt_cid, _, _, _)) =
+                self.inner
+                    .pool
+                    .pick_carrier_where(Priority::P0, len, Some(slow_cid), |cid, k| {
+                        self.is_carrier_ready_for(cid, k, Priority::P0)
+                    })
+            {
+                self.inner.hedged_frames.fetch_add(1, Ordering::Relaxed);
+                self.inner.pool.record_tx_tracked(alt_cid, len, false);
+                self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
+                let _ = self.send_via_carrier_queue(alt_cid, frame).await;
+            }
+        }
+
+        for (old_cid, len, mut frame) in to_retransmit {
+            self.inner.pool.record_loss(old_cid, len);
+            frame.priority = Priority::P0;
+            if let Some((new_cid, new_kind, _, _)) =
+                self.inner.pool.pick_carrier(Priority::P0, len, None)
+            {
+                {
+                    let mut inf = self.inner.inflight.lock();
+                    inf.reassign_carrier(frame.frame_seq, new_cid, new_kind);
+                    self.inner
+                        .udp_inflight_approx
+                        .store(inf.udp_count, Ordering::Relaxed);
+                }
+                self.inner.pool.record_tx_tracked(new_cid, len, true);
+                self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
+                if !self.send_via_carrier_queue(new_cid, frame).await {
+                    self.kill_carrier(new_cid);
+                }
+            }
+        }
+    }
+
+    async fn send_carrier_pings(&self) {
+        let now_ms = unix_millis();
+        for (cid, _, _) in self.inner.pool.all_alive_carriers() {
+            let ping_id = self.inner.next_ping_id.fetch_add(1, Ordering::Relaxed);
+            let ping = PingPayload {
+                ping_id,
+                sent_ms: now_ms,
+                carrier_id: cid,
+            };
+            let f = Frame::new(
+                FrameType::Ping,
+                Priority::P0,
+                self.inner.session_id,
+                0,
+                0,
+                0,
+                ping.encode(),
+            );
+            self.send_control_frame_fast(cid, f);
+        }
+    }
+
+    async fn flush_ack(&self, force: bool) {
+        let Some((cid, _, _)) = self.inner.pool.lowest_rtt_carrier() else {
+            return;
+        };
+        let ack_opt = self.inner.ack_tracker.lock().take_if_ready(force, cid);
+        if let Some(ack) = ack_opt {
+            let f = Frame::new(
+                FrameType::Ack,
+                Priority::P0,
+                self.inner.session_id,
+                0,
+                0,
+                0,
+                ack.encode(),
+            );
+            self.send_control_frame_fast(cid, f);
+        }
+    }
+
+    async fn on_incoming_frame(&self, carrier_id: u32, carrier_kind: CarrierKind, frame: Frame) {
+        let len = frame.encoded_len() as u64;
+        self.inner.pool.record_rx(carrier_id, len);
+        self.inner.rx_bytes_total.fetch_add(len, Ordering::Relaxed);
+
+        match frame.frame_type {
+            FrameType::Ping => {
+                if let Ok(ping) = PingPayload::decode(frame.payload) {
+                    let pong = PongPayload {
+                        ping_id: ping.ping_id,
+                        echo_sent_ms: ping.sent_ms,
+                        carrier_id: ping.carrier_id,
+                        rx_goodput_bps: 0,
+                        rx_loss_ppm: 0,
+                    };
+                    let resp = Frame::new(
+                        FrameType::Pong,
+                        Priority::P0,
+                        self.inner.session_id,
+                        0,
+                        0,
+                        0,
+                        pong.encode(),
+                    );
+                    self.send_control_frame_fast(carrier_id, resp);
+                }
+            }
+            FrameType::Pong => {
+                if let Ok(pong) = PongPayload::decode(frame.payload) {
+                    let now_ms = unix_millis();
+                    let rtt_ms = now_ms.saturating_sub(pong.echo_sent_ms).clamp(1, 5000);
+                    self.inner
+                        .pool
+                        .record_rtt(carrier_id, Duration::from_millis(rtt_ms));
+                }
+            }
+            FrameType::Ack => {
+                if let Ok(ack) = AckPayload::decode(frame.payload) {
+                    self.handle_ack(ack).await;
+                }
+            }
+            FrameType::FecRepair => {
+                let recovered = self
+                    .inner
+                    .fec_decoder
+                    .lock()
+                    .on_repair_frame(&frame)
+                    .unwrap_or_default();
+                for rec_frame in recovered {
+                    let seq = rec_frame.frame_seq;
+                    if self.handle_data_frame(rec_frame).await && seq > 0 {
+                        self.inner.ack_tracker.lock().record(seq);
+                    }
+                }
+            }
+            FrameType::OpenStream
+            | FrameType::StreamData
+            | FrameType::CloseStream
+            | FrameType::Datagram => {
+                let seq = frame.frame_seq;
+                // Feed FEC decoder ONLY when TurboUDP is active!
+                // On pure StealthTCP, FEC is never emitted -> skips 100% of BLAKE3 + re-encode CPU cost!
+                let extra_recovered = if seq > 0
+                    && carrier_kind == CarrierKind::TurboUdp
+                    && matches!(
+                        frame.frame_type,
+                        FrameType::OpenStream | FrameType::StreamData | FrameType::CloseStream
+                    ) {
+                    self.inner
+                        .fec_decoder
+                        .lock()
+                        .on_source_frame(&frame)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                // ONLY ACK a frame AFTER it has been genuinely accepted (never ACK a dropped early frame!)
+                if self.handle_data_frame(frame).await && seq > 0 {
+                    self.inner.ack_tracker.lock().record(seq);
+                }
+                for rec in extra_recovered {
+                    let rseq = rec.frame_seq;
+                    if self.handle_data_frame(rec).await && rseq > 0 {
+                        self.inner.ack_tracker.lock().record(rseq);
+                    }
+                }
+                self.flush_ack(false).await;
+            }
+            FrameType::MigrateHint => {
+                // Smooth drain hint from peer
+                self.inner.pool.mark_draining(carrier_id);
+            }
+        }
+    }
+
+    async fn handle_ack(&self, ack: AckPayload) {
+        self.inner.has_received_ack.store(true, Ordering::Relaxed);
+        let now = Instant::now();
+        let fastest_srtt = self.inner.pool.fastest_srtt_ms().clamp(20.0, 400.0);
+        let retx_cooldown = Duration::from_millis((fastest_srtt * 0.9).max(55.0) as u64);
+        let mut acked_entries = Vec::new();
+        let mut fast_retransmit: Vec<(u32, u64, Frame)> = Vec::new();
+
+        {
+            let mut inf = self.inner.inflight.lock();
+            let acked_seqs: Vec<u64> = inf
+                .map
+                .keys()
+                .copied()
+                .filter(|&seq| ack.acks_seq(seq))
+                .collect();
+            let mut max_acked_udp: Option<(u64, Instant)> = None;
+            for seq in acked_seqs {
+                if let Some(e) = inf.remove(seq) {
+                    if e.carrier_kind == CarrierKind::TurboUdp {
+                        if max_acked_udp.map(|(ms, _)| seq > ms).unwrap_or(true) {
+                            max_acked_udp = Some((seq, e.sent_at));
+                        }
+                    }
+                    acked_entries.push(e);
+                }
+            }
+
+            // RTT-immune QUIC RFC 9000 packet-threshold fast retransmit:
+            // Compare ONLY against the highest JUST-ACKED `TurboUdp` frame's `sent_at`!
+            // Requires >= 8 newer UDP frames ACKed AND >= 25ms separation between send times.
+            // Also guard against truncated SACK reports (>=120 ranges): only fast-retransmit
+            // frames inside the reliably reported oldest-hole window so omitted middle ranges
+            // NEVER trigger false retransmit storms!
+            let oldest_safe_ceiling = if ack.ranges.len() >= AckPayload::MAX_ENCODED_RANGES - 10 {
+                ack.ranges.get(75).map(|&(_, e)| e).unwrap_or(u64::MAX)
+            } else {
+                u64::MAX
+            };
+            if let Some((max_udp_seq, max_udp_sent_at)) = max_acked_udp {
+                let mut gap_seqs: Vec<u64> = inf
+                    .map
+                    .iter()
+                    .filter(|(&seq, e)| {
+                        e.carrier_kind == CarrierKind::TurboUdp
+                            && seq <= oldest_safe_ceiling
+                            && max_udp_seq >= seq.saturating_add(8)
+                            && max_udp_sent_at.saturating_duration_since(e.sent_at)
+                                >= Duration::from_millis(25)
+                            && now.saturating_duration_since(e.last_retx_at) >= retx_cooldown
+                    })
+                    .map(|(&seq, _)| seq)
+                    .collect();
+                gap_seqs.sort_unstable();
+                for seq in gap_seqs.into_iter().take(48) {
+                    if let Some(e) = inf.map.get_mut(&seq) {
+                        e.last_retx_at = now;
+                        e.retries = e.retries.saturating_add(1);
+                        fast_retransmit.push((
+                            e.carrier_id,
+                            e.frame.encoded_len() as u64,
+                            e.frame.clone(),
+                        ));
+                    }
+                }
+            }
+            self.inner
+                .udp_inflight_approx
+                .store(inf.udp_count, Ordering::Relaxed);
+        }
+
+        if !acked_entries.is_empty() {
+            self.inner.tx_carrier_ready.notify_one();
+        }
+
+        for e in acked_entries {
+            let rtt = now.saturating_duration_since(e.sent_at);
+            let len = e.frame.encoded_len() as u64;
+            self.inner.pool.record_ack(e.carrier_id, len, 0);
+            if e.retries == 0 {
+                self.inner.pool.record_rtt(e.carrier_id, rtt);
+                if e.frame.priority == Priority::P0 {
+                    let mut samples = self.inner.p0_rtt_samples.lock();
+                    if samples.len() >= 32 {
+                        samples.pop_front();
+                    }
+                    samples.push_back(rtt.as_secs_f64() * 1000.0);
+                }
+            }
+        }
+
+        for (old_cid, len, mut frame) in fast_retransmit {
+            self.inner.pool.record_loss(old_cid, len);
+            frame.priority = Priority::P0;
+            if let Some((new_cid, new_kind, _, _)) =
+                self.inner.pool.pick_carrier(Priority::P0, len, None)
+            {
+                {
+                    let mut inf = self.inner.inflight.lock();
+                    inf.reassign_carrier(frame.frame_seq, new_cid, new_kind);
+                    self.inner
+                        .udp_inflight_approx
+                        .store(inf.udp_count, Ordering::Relaxed);
+                }
+                self.inner.pool.record_tx_tracked(new_cid, len, true);
+                self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
+                if !self.send_via_carrier_queue(new_cid, frame).await {
+                    self.kill_carrier(new_cid);
+                }
+            }
+        }
+    }
+
+    async fn handle_data_frame(&self, frame: Frame) -> bool {
+        match frame.frame_type {
+            FrameType::OpenStream => {
+                if self.inner.streams.contains_key(&frame.stream_id) {
+                    // Duplicate hedged/FEC OpenStream: already accepted
+                    return true;
+                }
+                let Ok(open) = OpenStreamPayload::decode(frame.payload) else {
+                    return false;
+                };
+                let (rx_tx, rx_rx) = mpsc::channel(1024);
+                let host_hint = match &open.target {
+                    TargetAddr::Domain(d, _) => Some(d.clone()),
+                    _ => None,
+                };
+                let state = Arc::new(StreamState {
+                    reorder: tokio::sync::Mutex::new(StreamReorderBuffer::new(PER_STREAM_REORDER_MAX_BYTES)),
+                    rx_tx: Mutex::new(Some(rx_tx.clone())),
+                    closed: AtomicBool::new(false),
+                    tx_stream_seq: AtomicU32::new(0),
+                    tx_bytes_transferred: AtomicU64::new(0),
+                    target_port: open.target.port(),
+                    host_hint,
+                });
+                self.inner.streams.insert(frame.stream_id, state.clone());
+                if !open.initial_data.is_empty() {
+                    let _ = rx_tx.try_send(open.initial_data);
+                }
+                // Replay any frames that arrived over a faster parallel carrier before OpenStream
+                if let Some((_, queued)) = self.inner.early_frames.remove(&frame.stream_id) {
+                    for early in queued {
+                        let _ = Box::pin(self.handle_data_frame(early)).await;
+                    }
+                }
+                let stream = LocaStream {
+                    session: self.clone(),
+                    stream_id: frame.stream_id,
+                    state,
+                    rx_rx,
+                    read_buf: Bytes::new(),
+                };
+                let _ = self
+                    .inner
+                    .incoming_streams_tx
+                    .send(IncomingStream {
+                        target: open.target,
+                        stream,
+                    })
+                    .await;
+                true
+            }
+            FrameType::StreamData => {
+                let Some(st) = self.inner.streams.get(&frame.stream_id).map(|r| r.clone()) else {
+                    // May have arrived ahead of OpenStream across parallel carriers; buffer boundedly!
+                    if self.inner.early_frames.len() < 512 {
+                        let mut entry = self.inner.early_frames.entry(frame.stream_id).or_default();
+                        if entry.len() < 512 {
+                            entry.push(frame);
+                            return true;
+                        }
+                    }
+                    // Not accepted -> return false so sender does NOT receive a false ACK!
+                    return false;
+                };
+                let mut rb = st.reorder.lock().await;
+                let chunks = match rb.push(frame.stream_seq, frame.payload) {
+                    Ok(chunks) => chunks,
+                    Err(_) => {
+                        // NEVER suicide the stream on temporary ECMP reorder pressure!
+                        // Reject ONLY this future out-of-order frame (returning `false` withholds its ACK
+                        // so the sender rescues/hedges the missing head naturally).
+                        return false;
+                    }
+                };
+                if frame.flags.has(FrameFlags::FIN) {
+                    rb.set_fin(frame.stream_seq.wrapping_add(1));
+                }
+                let finished = rb.is_finished();
+                let Some(tx) = st.rx_sender() else {
+                    drop(rb);
+                    self.inner.streams.remove(&frame.stream_id);
+                    return false;
+                };
+                for chunk in chunks {
+                    if tx.send(chunk).await.is_err() {
+                        drop(rb);
+                        st.close_rx();
+                        self.inner.streams.remove(&frame.stream_id);
+                        return false;
+                    }
+                }
+                drop(rb);
+                if finished {
+                    st.close_rx();
+                    self.inner.streams.remove(&frame.stream_id);
+                }
+                true
+            }
+            FrameType::CloseStream => {
+                if let Some(st) = self.inner.streams.get(&frame.stream_id).map(|r| r.clone()) {
+                    let finished = {
+                        let mut rb = st.reorder.lock().await;
+                        if frame.flags.has(FrameFlags::RST) {
+                            true
+                        } else {
+                            rb.set_fin(frame.stream_seq);
+                            rb.is_finished()
+                        }
+                    };
+                    if finished {
+                        st.close_rx();
+                        self.inner.streams.remove(&frame.stream_id);
+                    }
+                }
+                true
+            }
+            FrameType::Datagram => {
+                if let Ok(open) = OpenStreamPayload::decode(frame.payload) {
+                    let _ = self
+                        .inner
+                        .incoming_datagrams_tx
+                        .try_send(LocaDatagram {
+                            stream_id: frame.stream_id,
+                            target: open.target,
+                            payload: open.initial_data,
+                        });
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    async fn send_stream_chunk(&self, stream_id: u32, state: &StreamState, data: Bytes) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + MAX_PAYLOAD_LEN).min(data.len());
+            let slice = data.slice(offset..end);
+            let stream_seq = state.tx_stream_seq.fetch_add(1, Ordering::Relaxed);
+            let transferred = state
+                .tx_bytes_transferred
+                .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            let prio = classify_traffic(
+                stream_seq == 0,
+                state.target_port,
+                state.host_hint.as_deref(),
+                &slice,
+                transferred,
+            );
+            let frame_seq = self.alloc_frame_seq();
+            let frame = Frame::new(
+                FrameType::StreamData,
+                prio,
+                self.inner.session_id,
+                stream_id,
+                frame_seq,
+                stream_seq,
+                slice,
+            );
+            self.enqueue_frame(frame).await?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    fn close_stream_async(&self, stream_id: u32) {
+        if let Some((_, st)) = self.inner.streams.remove(&stream_id) {
+            if !st.closed.swap(true, Ordering::SeqCst) {
+                let frame_seq = self.alloc_frame_seq();
+                let frame = Frame::new(
+                    FrameType::CloseStream,
+                    Priority::P0,
+                    self.inner.session_id,
+                    stream_id,
+                    frame_seq,
+                    st.tx_stream_seq.load(Ordering::Relaxed),
+                    Bytes::new(),
+                )
+                .with_flags(FrameFlags::new(FrameFlags::FIN));
+                self.enqueue_frame_nonblocking(frame);
+            }
+        }
+    }
+}
+
+/// Full-duplex logical stream over `LocaSession` implementing `AsyncRead` + `AsyncWrite`.
+pub struct LocaStream {
+    session: LocaSession,
+    stream_id: u32,
+    state: Arc<StreamState>,
+    rx_rx: mpsc::Receiver<Bytes>,
+    read_buf: Bytes,
+}
+
+impl LocaStream {
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Async convenience write with bounded backpressure.
+    pub async fn write_bytes(&self, data: Bytes) -> Result<()> {
+        self.session
+            .send_stream_chunk(self.stream_id, &self.state, data)
+            .await
+    }
+
+    pub async fn read_chunk(&mut self) -> Option<Bytes> {
+        if !self.read_buf.is_empty() {
+            return Some(std::mem::take(&mut self.read_buf));
+        }
+        self.rx_rx.recv().await
+    }
+}
+
+impl Drop for LocaStream {
+    fn drop(&mut self) {
+        self.session.close_stream_async(self.stream_id);
+    }
+}
+
+impl AsyncRead for LocaStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let n = self.read_buf.len().min(buf.remaining());
+            let take = self.read_buf.split_to(n);
+            buf.put_slice(&take);
+            return Poll::Ready(Ok(()));
+        }
+        match self.rx_rx.poll_recv(cx) {
+            Poll::Ready(Some(mut chunk)) => {
+                let n = chunk.len().min(buf.remaining());
+                let take = chunk.split_to(n);
+                buf.put_slice(&take);
+                if !chunk.is_empty() {
+                    self.read_buf = chunk;
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(())), // EOF
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for LocaStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.session.is_closed() || self.state.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "loca stream closed",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Slice up to 32 * MAX_PAYLOAD_LEN (~38 KB) per poll_write for high-throughput batching
+        let take = buf.len().min(MAX_PAYLOAD_LEN * 32);
+        let data = Bytes::copy_from_slice(&buf[..take]);
+        let mut offset = 0usize;
+        let mut queued = 0usize;
+        while offset < data.len() {
+            let end = (offset + MAX_PAYLOAD_LEN).min(data.len());
+            let slice = data.slice(offset..end);
+            let stream_seq = self.state.tx_stream_seq.load(Ordering::Relaxed);
+            let transferred = self.state.tx_bytes_transferred.load(Ordering::Relaxed);
+            let prio = classify_traffic(
+                stream_seq == 0,
+                self.state.target_port,
+                self.state.host_hint.as_deref(),
+                &slice,
+                transferred,
+            );
+            let frame = Frame::new(
+                FrameType::StreamData,
+                prio,
+                self.session.inner.session_id,
+                self.stream_id,
+                self.session.alloc_frame_seq(),
+                stream_seq,
+                slice.clone(),
+            );
+            if self
+                .session
+                .inner
+                .tx_queue
+                .lock()
+                .push(prio, frame)
+                .is_err()
+            {
+                if queued > 0 {
+                    break;
+                }
+                // Register waker for instant microsecond wakeup as soon as dispatcher drains tx_queue!
+                {
+                    let mut wakers = self.session.inner.tx_space_wakers.lock();
+                    if wakers.len() < 64 {
+                        wakers.push(cx.waker().clone());
+                    }
+                }
+                return Poll::Pending;
+            }
+            self.state.tx_stream_seq.fetch_add(1, Ordering::Relaxed);
+            self.state
+                .tx_bytes_transferred
+                .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            queued += slice.len();
+            offset = end;
+        }
+        if queued > 0 {
+            self.session.inner.tx_notify.notify_one();
+        }
+        Poll::Ready(Ok(queued))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.session.close_stream_async(self.stream_id);
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct MemCarrier {
+        id: u32,
+        kind: CarrierKind,
+        created: Instant,
+        tx: mpsc::Sender<Frame>,
+        rx: tokio::sync::Mutex<mpsc::Receiver<Frame>>,
+        closed: AtomicBool,
+    }
+
+    impl MemCarrier {
+        fn pair(id: u32, kind: CarrierKind) -> (Arc<Self>, Arc<Self>) {
+            let (tx_a, rx_b) = mpsc::channel(1024);
+            let (tx_b, rx_a) = mpsc::channel(1024);
+            let now = Instant::now();
+            (
+                Arc::new(Self {
+                    id,
+                    kind,
+                    created: now,
+                    tx: tx_a,
+                    rx: tokio::sync::Mutex::new(rx_a),
+                    closed: AtomicBool::new(false),
+                }),
+                Arc::new(Self {
+                    id,
+                    kind,
+                    created: now,
+                    tx: tx_b,
+                    rx: tokio::sync::Mutex::new(rx_b),
+                    closed: AtomicBool::new(false),
+                }),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Carrier for MemCarrier {
+        fn id(&self) -> u32 {
+            self.id
+        }
+        fn kind(&self) -> CarrierKind {
+            self.kind
+        }
+        fn label(&self) -> String {
+            format!("mem-{}", self.id)
+        }
+        fn created_at(&self) -> Instant {
+            self.created
+        }
+        async fn send_frame(&self, frame: Frame) -> Result<()> {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(ProtoError::SessionClosed);
+            }
+            self.tx
+                .send(frame)
+                .await
+                .map_err(|_| ProtoError::SessionClosed)
+        }
+        async fn recv_frame(&self) -> Result<Frame> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or(ProtoError::SessionClosed)
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_disconnect_failover_from_udp_to_multi_tcp_preserves_exact_stream() {
+        let (client, _, _) = LocaSession::new(
+            0x1234,
+            SessionRole::Client,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x1234,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+
+        let (c_udp, s_udp) = MemCarrier::pair(1, CarrierKind::TurboUdp);
+        let (c_tcp1, s_tcp1) = MemCarrier::pair(2, CarrierKind::StealthTcp);
+        let (c_tcp2, s_tcp2) = MemCarrier::pair(3, CarrierKind::StealthTcp);
+
+        client.attach_carrier(c_udp.clone());
+        client.attach_carrier(c_tcp1);
+        client.attach_carrier(c_tcp2);
+
+        server.attach_carrier(s_udp.clone());
+        server.attach_carrier(s_tcp1);
+        server.attach_carrier(s_tcp2);
+
+        let payload: Vec<u8> = (0..120_000).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        // Server echo task
+        let srv_task = tokio::spawn(async move {
+            let mut inc = inc_streams.recv().await.unwrap();
+            assert_eq!(
+                inc.target,
+                TargetAddr::Domain("tiktok.com".into(), 443)
+            );
+            let mut received = Vec::with_capacity(expected.len());
+            let mut buf = [0u8; 4096];
+            while received.len() < expected.len() {
+                let n = inc.stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(received, expected);
+            inc.stream.write_all(b"OK-ALL-RECEIVED").await.unwrap();
+        });
+
+        let mut stream = client
+            .open_tcp_stream(TargetAddr::Domain("tiktok.com".into(), 443))
+            .await
+            .unwrap();
+
+        // Send first half while UDP is alive
+        stream.write_all(&payload[..50_000]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // KILL UDP mid-stream (simulating sudden ISP UDP QoS blackout!)
+        c_udp.close();
+        s_udp.close();
+        client.kill_carrier(1);
+        server.kill_carrier(1);
+
+        // Send remaining 70KB — MUST migrate seamlessly over StealthTcpPool with ZERO error!
+        stream.write_all(&payload[50_000..]).await.unwrap();
+
+        let mut ack_buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut ack_buf))
+            .await
+            .expect("failover stream read timed out")
+            .unwrap();
+        assert_eq!(&ack_buf[..n], b"OK-ALL-RECEIVED");
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+    }
+
+    #[test]
+    fn ack_tracker_handles_50k_frames_past_single_gap_without_false_ack() {
+        let mut t = AckTracker::new();
+        for seq in 1..=100 {
+            t.record(seq);
+        }
+        // Drop seq = 101, then receive 50,000 subsequent frames (e.g. 200 Mbps cross-carrier burst!)
+        for seq in 102..=50_101 {
+            t.record(seq);
+        }
+        let ack = t.take_if_ready(true, 1).unwrap();
+        assert_eq!(ack.cumulative_acked_seq, 100);
+        assert!(!ack.acks_seq(101), "missing seq 101 must NEVER be falsely ACKed!");
+        assert!(ack.acks_seq(50_101));
+        assert_eq!(ack.ranges, vec![(102, 50_101)]);
+
+        // Now missing seq 101 finally arrives -> cumulative collapses cleanly to 50_101!
+        t.record(101);
+        let ack2 = t.take_if_ready(true, 1).unwrap();
+        assert_eq!(ack2.cumulative_acked_seq, 50_101);
+        assert!(ack2.ranges.is_empty());
+    }
+}

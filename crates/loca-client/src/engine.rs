@@ -1,0 +1,1294 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use loca_proto::{
+    decode_loca_uri, encode_loca_uri, Carrier, CarrierHealth, EngineMode, LocaSession, NodeConfig,
+    ProtocolTuning, SessionRole, SessionTelemetry, TargetAddr,
+};
+use loca_transport::{ClientTransportManager, StealthTcpCarrier, TurboUdpCarrier};
+
+use crate::inbound::{
+    start_mixed_inbound_backend, InboundHandle, LanDeviceSnapshot, ProxyBackend,
+};
+use crate::lan_share::{build_shadowrocket_lan_info, ShadowrocketLanInfo};
+use crate::router::{cn_cidr_range_count, RouteTestResult, Router, RoutingPreset, RoutingRules};
+use crate::sidecar::{sidecar_availability, start_sidecar_for_uri, SidecarHandle};
+use crate::subscription::{
+    fetch_team_subscription, parse_legacy_uri, LegacyNode, TeamSubscription,
+};
+use crate::tun::{start_wintun_mode, TunHandle};
+
+const MAX_LOG_ENTRIES: usize = 300;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Multi-Country Multi-Port concurrent scraping binding (e.g. :20001 Saudi, :20002 Dubai, :20003 Morocco).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPortBinding {
+    pub id: String,
+    /// Target ID pointing to either a `TeamSubscription.id` or `NodeConfig.id`
+    pub target_id: String,
+    pub label: String,
+    pub flag: String,
+    pub local_port: u16,
+    #[serde(default)]
+    pub lan_share: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPortStatus {
+    pub id: String,
+    pub target_id: String,
+    pub label: String,
+    pub flag: String,
+    pub local_port: u16,
+    pub lan_share: bool,
+    pub running: bool,
+    pub active_engine: String,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub active_streams: usize,
+    pub reject_reason: Option<String>,
+}
+
+/// Masked summary of the currently selected MCN Country Line subscription (hides raw VPS/residential creds).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSubscriptionSummary {
+    pub id: String,
+    pub name: String,
+    pub flag: String,
+    pub country_code: String,
+    pub status: String,
+    pub status_message: String,
+    pub expires_at: Option<u64>,
+    pub remaining_days: Option<i64>,
+    pub quota_bytes: u64,
+    pub used_up_bytes: u64,
+    pub used_down_bytes: u64,
+    pub masked_endpoint: String,
+    pub outbound_mode: String,
+    pub has_vless_backup: bool,
+    pub has_hy2_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub local_port: u16,
+    pub lan_share: bool,
+    pub system_proxy: bool,
+    pub tun_enabled: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    pub routing: RoutingRules,
+    pub engine_mode: EngineMode,
+    /// Points to a `TeamSubscription.id`, `NodeConfig.id`, or `LegacyNode.id`
+    pub active_node_id: Option<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<TeamSubscription>,
+    pub nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub legacy_nodes: Vec<LegacyNode>,
+    #[serde(default)]
+    pub multi_port_bindings: Vec<MultiPortBinding>,
+    pub theme: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            local_port: 10808,
+            lan_share: true,
+            system_proxy: true,
+            tun_enabled: false,
+            close_to_tray: true,
+            minimize_to_tray: true,
+            routing: RoutingRules::default(),
+            engine_mode: EngineMode::TikTokLivePriority,
+            active_node_id: None,
+            subscriptions: Vec::new(),
+            nodes: Vec::new(),
+            legacy_nodes: Vec::new(),
+            multi_port_bindings: Vec::new(),
+            theme: "dark".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub ts_ms: u64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub node_id: String,
+    pub ok: bool,
+    pub tcp_rtt_ms: Option<u64>,
+    pub udp_rtt_ms: Option<u64>,
+    pub exit_ip: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartImportResult {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub running: bool,
+    pub active_node_name: Option<String>,
+    pub active_protocol_label: String,
+    pub failover_to_sidecar: bool,
+    pub reject_reason: Option<String>,
+    pub active_subscription: Option<ActiveSubscriptionSummary>,
+    pub local_port: u16,
+    pub lan_share: bool,
+    pub system_proxy: bool,
+    pub tun_active: bool,
+    pub routing_preset: RoutingPreset,
+    pub direct_hits: u64,
+    pub proxy_hits: u64,
+    pub cn_cidr_count: usize,
+    pub uptime_secs: u64,
+    pub telemetry: Option<SessionTelemetry>,
+    pub lan_devices: Vec<LanDeviceSnapshot>,
+    pub shadowrocket_lan: ShadowrocketLanInfo,
+    pub sidecar_xray_ready: bool,
+    pub sidecar_hy2_ready: bool,
+    pub multi_ports: Vec<MultiPortStatus>,
+    pub recent_logs: Vec<LogEntry>,
+}
+
+struct RunningRuntime {
+    display_name: String,
+    session: Option<LocaSession>,
+    router: Arc<Router>,
+    backend: ProxyBackend,
+    transport: Option<ClientTransportManager>,
+    sidecar: Arc<tokio::sync::Mutex<Option<SidecarHandle>>>,
+    failover_shutdown: Arc<AtomicBool>,
+    inbound: InboundHandle,
+    tun: Option<TunHandle>,
+    started_at: Instant,
+}
+
+struct RunningMultiPort {
+    binding: MultiPortBinding,
+    session: LocaSession,
+    transport: ClientTransportManager,
+    inbound: InboundHandle,
+}
+
+/// Top-level hybrid desktop proxy controller embedded directly inside the Tauri v2 backend.
+pub struct LocaClientEngine {
+    config_path: PathBuf,
+    settings: Mutex<AppSettings>,
+    runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
+    multi_ports: tokio::sync::Mutex<HashMap<String, RunningMultiPort>>,
+    logs: Arc<Mutex<VecDeque<LogEntry>>>,
+}
+
+impl LocaClientEngine {
+    pub fn load_or_create(config_path: PathBuf) -> Self {
+        let settings = if config_path.exists() {
+            std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+                .unwrap_or_default()
+        } else {
+            AppSettings::default()
+        };
+
+        let engine = Self {
+            config_path,
+            settings: Mutex::new(settings),
+            runtime: tokio::sync::Mutex::new(None),
+            multi_ports: tokio::sync::Mutex::new(HashMap::new()),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
+        };
+        engine.log(
+            "INFO",
+            "LocaProxy v2.0 混合引擎初始化完成 (LocaProto v1.3 + VLESS/Hy2 故障热备 + 多国多端口并发)",
+        );
+        engine
+    }
+
+    fn work_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("sidecar_tmp"))
+            .unwrap_or_else(|| PathBuf::from("sidecar_tmp"))
+    }
+
+    pub fn log(&self, level: &str, msg: impl Into<String>) {
+        let entry = LogEntry {
+            ts_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            level: level.to_string(),
+            message: msg.into(),
+        };
+        let mut g = self.logs.lock();
+        if g.len() >= MAX_LOG_ENTRIES {
+            g.pop_front();
+        }
+        g.push_back(entry);
+    }
+
+    pub fn settings(&self) -> AppSettings {
+        self.settings.lock().clone()
+    }
+
+    pub async fn save_settings(&self, new_settings: AppSettings) -> anyhow::Result<()> {
+        let prev_sys_proxy = self.settings.lock().system_proxy;
+        *self.settings.lock() = new_settings.clone();
+        persist_settings(&self.config_path, &new_settings)?;
+
+        let g = self.runtime.lock().await;
+        if let Some(rt) = g.as_ref() {
+            rt.router.update_rules(new_settings.routing.clone());
+            if let Some(sess) = &rt.session {
+                sess.set_engine_mode(new_settings.engine_mode);
+            }
+            if prev_sys_proxy != new_settings.system_proxy {
+                let _ = set_windows_system_proxy(new_settings.system_proxy, new_settings.local_port);
+                self.log(
+                    "INFO",
+                    if new_settings.system_proxy {
+                        format!(
+                            "Windows 系统代理已实时启用 -> 127.0.0.1:{}",
+                            new_settings.local_port
+                        )
+                    } else {
+                        "Windows 系统代理已实时清除".into()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn set_routing_preset(&self, preset: RoutingPreset) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock();
+            s.routing.preset = preset;
+            persist_settings(&self.config_path, &s)?;
+        }
+        let g = self.runtime.lock().await;
+        if let Some(rt) = g.as_ref() {
+            rt.router.update_preset(preset);
+        }
+        let label = match preset {
+            RoutingPreset::BypassCn => "绕过大陆 (GeoIP+GeoSite 直连)",
+            RoutingPreset::Global => "全局代理",
+            RoutingPreset::TikTokOnly => "仅 TikTok / 规则代理",
+            RoutingPreset::Direct => "全部直连",
+        };
+        self.log("INFO", format!("分流模式已实时切换 -> {label}"));
+        Ok(())
+    }
+
+    pub async fn toggle_system_proxy(&self, enable: bool) -> anyhow::Result<()> {
+        let port = {
+            let mut s = self.settings.lock();
+            s.system_proxy = enable;
+            persist_settings(&self.config_path, &s)?;
+            s.local_port
+        };
+        if self.runtime.lock().await.is_some() || !enable {
+            set_windows_system_proxy(enable, port)?;
+        }
+        self.log(
+            "INFO",
+            if enable {
+                format!("系统代理已设为自动接管 (127.0.0.1:{port})")
+            } else {
+                "系统代理已清除".into()
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn test_route(&self, input: &str) -> RouteTestResult {
+        let g = self.runtime.lock().await;
+        if let Some(rt) = g.as_ref() {
+            return rt.router.test_input(input);
+        }
+        drop(g);
+        let s = self.settings.lock().clone();
+        let vps_host = self.resolve_active_host(&s).unwrap_or_default();
+        let temp = Router::new(s.routing, vps_host);
+        temp.test_input(input)
+    }
+
+    fn resolve_active_host(&self, s: &AppSettings) -> Option<String> {
+        let id = s.active_node_id.as_deref()?;
+        if let Some(sub) = s.subscriptions.iter().find(|x| x.id == id) {
+            return Some(sub.loca_node.server_host.clone());
+        }
+        if let Some(n) = s.nodes.iter().find(|x| x.id == id) {
+            return Some(n.server_host.clone());
+        }
+        if let Some(l) = s.legacy_nodes.iter().find(|x| x.id == id) {
+            return l.server_display.split(':').next().map(|h| h.to_string());
+        }
+        None
+    }
+
+    /// Unified smart import supporting:
+    /// - LocaPanel Team Subscription URL (`http://` / `https://`)
+    /// - Direct LocaProto node (`loca://`)
+    /// - Legacy 3x-ui / third-party nodes (`vless://`, `hysteria2://`, `hy2://`)
+    pub async fn import_smart(&self, raw_input: &str) -> anyhow::Result<SmartImportResult> {
+        let trimmed = raw_input.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let sub = self.import_subscription(trimmed).await?;
+            Ok(SmartImportResult {
+                kind: "subscription".into(),
+                id: sub.id,
+                name: format!("{} {}", sub.flag, sub.name),
+            })
+        } else if trimmed.starts_with("loca://") {
+            let node = self.import_loca_uri(trimmed)?;
+            Ok(SmartImportResult {
+                kind: "loca".into(),
+                id: node.id,
+                name: node.name,
+            })
+        } else if trimmed.starts_with("vless://")
+            || trimmed.starts_with("hysteria2://")
+            || trimmed.starts_with("hy2://")
+        {
+            let leg = self.import_legacy_uri(trimmed)?;
+            Ok(SmartImportResult {
+                kind: leg.protocol,
+                id: leg.id,
+                name: leg.name,
+            })
+        } else {
+            anyhow::bail!("无法识别的链接格式（支持团队订阅 http(s)://、loca://、vless://、hysteria2://）")
+        }
+    }
+
+    pub async fn import_subscription(&self, url: &str) -> anyhow::Result<TeamSubscription> {
+        let sub = fetch_team_subscription(url).await?;
+        let mut s = self.settings.lock();
+        s.subscriptions.retain(|x| x.id != sub.id);
+        s.subscriptions.push(sub.clone());
+        s.active_node_id = Some(sub.id.clone());
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log(
+            "INFO",
+            format!(
+                "已同步团队国家专线: {} {} (状态: {}, 剩余天数: {:?})",
+                sub.flag, sub.name, sub.status, sub.remaining_days
+            ),
+        );
+        Ok(sub)
+    }
+
+    pub async fn refresh_subscriptions(&self) -> anyhow::Result<Vec<TeamSubscription>> {
+        let urls: Vec<(String, String)> = self
+            .settings
+            .lock()
+            .subscriptions
+            .iter()
+            .map(|s| (s.id.clone(), s.sub_url.clone()))
+            .collect();
+        let mut updated = Vec::new();
+        for (old_id, url) in urls {
+            match fetch_team_subscription(&url).await {
+                Ok(sub) => updated.push((old_id, sub)),
+                Err(e) => {
+                    self.log("WARN", format!("刷新订阅 {old_id} 失败: {e}"));
+                }
+            }
+        }
+        if !updated.is_empty() {
+            let mut s = self.settings.lock();
+            for (old_id, sub) in updated {
+                if let Some(slot) = s.subscriptions.iter_mut().find(|x| x.id == old_id) {
+                    *slot = sub;
+                }
+            }
+            let cloned = s.clone();
+            drop(s);
+            persist_settings(&self.config_path, &cloned)?;
+        }
+        Ok(self.settings.lock().subscriptions.clone())
+    }
+
+    pub fn delete_subscription(&self, id: &str) -> anyhow::Result<()> {
+        let mut s = self.settings.lock();
+        s.subscriptions.retain(|x| x.id != id);
+        if s.active_node_id.as_deref() == Some(id) {
+            s.active_node_id = s
+                .subscriptions
+                .first()
+                .map(|x| x.id.clone())
+                .or_else(|| s.nodes.first().map(|x| x.id.clone()))
+                .or_else(|| s.legacy_nodes.first().map(|x| x.id.clone()));
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log("INFO", format!("已移除团队订阅 {id}"));
+        Ok(())
+    }
+
+    pub fn import_legacy_uri(&self, uri: &str) -> anyhow::Result<LegacyNode> {
+        let node = parse_legacy_uri(uri)?;
+        let mut s = self.settings.lock();
+        s.legacy_nodes.retain(|n| n.id != node.id);
+        s.legacy_nodes.push(node.clone());
+        if s.active_node_id.is_none() {
+            s.active_node_id = Some(node.id.clone());
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log(
+            "INFO",
+            format!("已导入兼容节点 [{}]: {}", node.protocol.to_uppercase(), node.name),
+        );
+        Ok(node)
+    }
+
+    pub fn delete_legacy_node(&self, id: &str) -> anyhow::Result<()> {
+        let mut s = self.settings.lock();
+        s.legacy_nodes.retain(|n| n.id != id);
+        if s.active_node_id.as_deref() == Some(id) {
+            s.active_node_id = s
+                .subscriptions
+                .first()
+                .map(|x| x.id.clone())
+                .or_else(|| s.nodes.first().map(|x| x.id.clone()))
+                .or_else(|| s.legacy_nodes.first().map(|x| x.id.clone()));
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log("INFO", format!("已删除兼容节点 {id}"));
+        Ok(())
+    }
+
+    pub fn import_loca_uri(&self, uri: &str) -> anyhow::Result<NodeConfig> {
+        let node = decode_loca_uri(uri)?;
+        let mut s = self.settings.lock();
+        s.nodes.retain(|n| n.id != node.id);
+        s.nodes.push(node.clone());
+        if s.active_node_id.is_none() {
+            s.active_node_id = Some(node.id.clone());
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log("INFO", format!("已导入节点: {} ({})", node.name, node.server_host));
+        Ok(node)
+    }
+
+    pub fn upsert_node(&self, node: NodeConfig) -> anyhow::Result<NodeConfig> {
+        let mut s = self.settings.lock();
+        if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == node.id) {
+            *existing = node.clone();
+        } else {
+            s.nodes.push(node.clone());
+        }
+        if s.active_node_id.is_none() {
+            s.active_node_id = Some(node.id.clone());
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log("INFO", format!("已保存节点配置: {}", node.name));
+        Ok(node)
+    }
+
+    pub fn delete_node(&self, node_id: &str) -> anyhow::Result<()> {
+        let mut s = self.settings.lock();
+        s.nodes.retain(|n| n.id != node_id);
+        if s.active_node_id.as_deref() == Some(node_id) {
+            s.active_node_id = s
+                .subscriptions
+                .first()
+                .map(|x| x.id.clone())
+                .or_else(|| s.nodes.first().map(|n| n.id.clone()));
+        }
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        self.log("INFO", format!("已删除节点 {node_id}"));
+        Ok(())
+    }
+
+    pub fn export_node_uri(&self, node_id: &str) -> anyhow::Result<String> {
+        let s = self.settings.lock();
+        let node = s
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| anyhow::anyhow!("节点不存在"))?;
+        Ok(encode_loca_uri(node)?)
+    }
+
+    /// Start main desktop proxy for a TeamSubscription, LocaProto NodeConfig, or Legacy VLESS/Hy2 node!
+    pub async fn start(&self, node_id: Option<String>) -> anyhow::Result<()> {
+        self.stop().await;
+
+        enum SelectedTarget {
+            TeamSub(TeamSubscription),
+            LocaNode(NodeConfig),
+            Legacy(LegacyNode),
+        }
+
+        let (selected, local_port, lan_share, sys_proxy, tun_enabled, routing, engine_mode) = {
+            let mut s = self.settings.lock();
+            if let Some(id) = node_id {
+                s.active_node_id = Some(id);
+            }
+            let target_id = s
+                .active_node_id
+                .clone()
+                .or_else(|| s.subscriptions.first().map(|x| x.id.clone()))
+                .or_else(|| s.nodes.first().map(|x| x.id.clone()))
+                .or_else(|| s.legacy_nodes.first().map(|x| x.id.clone()))
+                .ok_or_else(|| anyhow::anyhow!("请先导入国家线路订阅链接或节点"))?;
+
+            let sel = if let Some(sub) = s.subscriptions.iter().find(|x| x.id == target_id).cloned() {
+                SelectedTarget::TeamSub(sub)
+            } else if let Some(node) = s.nodes.iter().find(|x| x.id == target_id).cloned() {
+                SelectedTarget::LocaNode(node)
+            } else if let Some(leg) = s.legacy_nodes.iter().find(|x| x.id == target_id).cloned() {
+                SelectedTarget::Legacy(leg)
+            } else {
+                anyhow::bail!("选中的线路/节点不存在");
+            };
+            (
+                sel,
+                s.local_port,
+                s.lan_share,
+                s.system_proxy,
+                s.tun_enabled,
+                s.routing.clone(),
+                s.engine_mode,
+            )
+        };
+
+        let work_dir = self.work_dir();
+        let failover_shutdown = Arc::new(AtomicBool::new(false));
+        let sidecar_slot: Arc<tokio::sync::Mutex<Option<SidecarHandle>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+
+        let (display_name, session_opt, transport_opt, backend, inbound, router, tun) = match selected {
+            SelectedTarget::Legacy(leg) => {
+                let handle = start_sidecar_for_uri(&leg.raw_uri, &work_dir).await?;
+                let label = format!("兼容内核: {}", handle.protocol);
+                let socks_port = handle.socks_port;
+                *sidecar_slot.lock().await = Some(handle);
+                let backend = ProxyBackend::sidecar_only(socks_port, label);
+                let vps_host = leg.server_display.split(':').next().unwrap_or("").to_string();
+                let router = Arc::new(Router::new(routing, vps_host));
+                let inbound = start_mixed_inbound_backend(
+                    local_port,
+                    lan_share,
+                    backend.clone(),
+                    None,
+                    router.clone(),
+                )
+                .await?;
+                (leg.name, None, None, backend, inbound, router, None)
+            }
+            SelectedTarget::LocaNode(mut node) => {
+                node.tuning.engine_mode = engine_mode;
+                let session_id = rand::thread_rng().next_u64().max(1);
+                let (session, _inc_s, inc_d) =
+                    LocaSession::new(session_id, SessionRole::Client, node.tuning.clone());
+                let transport = ClientTransportManager::start(node.clone(), session.clone(), false);
+                let router = Arc::new(Router::new(routing, node.server_host.clone()));
+                let backend = ProxyBackend::loca_primary(session.clone());
+                let inbound = start_mixed_inbound_backend(
+                    local_port,
+                    lan_share,
+                    backend.clone(),
+                    Some(inc_d),
+                    router.clone(),
+                )
+                .await?;
+                let tun = if tun_enabled {
+                    start_wintun_mode(session.clone(), router.clone(), Some(node.server_host.clone()))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                (
+                    node.name,
+                    Some(session),
+                    Some(transport),
+                    backend,
+                    inbound,
+                    router,
+                    tun,
+                )
+            }
+            SelectedTarget::TeamSub(sub) => {
+                let mut node = sub.loca_node.clone();
+                node.tuning.engine_mode = engine_mode;
+                let session_id = rand::thread_rng().next_u64().max(1);
+                let (session, _inc_s, inc_d) =
+                    LocaSession::new(session_id, SessionRole::Client, node.tuning.clone());
+                let transport = ClientTransportManager::start(node.clone(), session.clone(), false);
+                let router = Arc::new(Router::new(routing, node.server_host.clone()));
+                let backend = ProxyBackend::loca_primary(session.clone());
+                let inbound = start_mixed_inbound_backend(
+                    local_port,
+                    lan_share,
+                    backend.clone(),
+                    Some(inc_d),
+                    router.clone(),
+                )
+                .await?;
+                let tun = if tun_enabled {
+                    start_wintun_mode(session.clone(), router.clone(), Some(node.server_host.clone()))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+
+                // Spawn automatic LocaProto -> VLESS/Hy2 failover supervisor!
+                if sub.vless_uri.is_some() || sub.hy2_uri.is_some() {
+                    let sess_c = session.clone();
+                    let bk_c = backend.clone();
+                    let sc_c = sidecar_slot.clone();
+                    let sd_c = failover_shutdown.clone();
+                    let vless_u = sub.vless_uri.clone();
+                    let hy2_u = sub.hy2_uri.clone();
+                    let wd_c = work_dir.clone();
+                    let logs_c = self.logs.clone();
+                    tokio::spawn(async move {
+                        let mut down_secs = 0u32;
+                        let mut up_secs = 0u32;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if sd_c.load(Ordering::Relaxed) || sess_c.is_closed() {
+                                break;
+                            }
+                            let snap = sess_c.pool().snapshot();
+                            let has_healthy = snap.carriers.iter().any(|c| {
+                                !matches!(c.health, CarrierHealth::Dead | CarrierHealth::Draining)
+                            });
+                            if has_healthy {
+                                down_secs = 0;
+                                up_secs += 2;
+                                if bk_c.is_fallback_active() && up_secs >= 6 {
+                                    bk_c.restore_primary();
+                                    if let Some(mut old) = sc_c.lock().await.take() {
+                                        old.stop();
+                                    }
+                                    push_log(&logs_c, "INFO", "LocaProto 主通道已恢复健康，已自动无感切回主通道");
+                                }
+                            } else {
+                                up_secs = 0;
+                                down_secs += 2;
+                                if !bk_c.is_fallback_active() && down_secs >= 8 {
+                                    // Try VLESS-XHTTP-REALITY first, then Hysteria2
+                                    let candidates: Vec<&str> = vless_u
+                                        .as_deref()
+                                        .into_iter()
+                                        .chain(hy2_u.as_deref())
+                                        .collect();
+                                    for cand in candidates {
+                                        match start_sidecar_for_uri(cand, &wd_c).await {
+                                            Ok(handle) => {
+                                                let lbl = format!("自动热备: {}", handle.protocol);
+                                                let port = handle.socks_port;
+                                                *sc_c.lock().await = Some(handle);
+                                                bk_c.activate_fallback(port, lbl.clone());
+                                                push_log(
+                                                    &logs_c,
+                                                    "WARN",
+                                                    format!("LocaProto 连续 8s 无可用通道，已自动无感热切至 [{lbl}]"),
+                                                );
+                                                break;
+                                            }
+                                            Err(_) => continue,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                (
+                    format!("{} {}", sub.flag, sub.name),
+                    Some(session),
+                    Some(transport),
+                    backend,
+                    inbound,
+                    router,
+                    tun,
+                )
+            }
+        };
+
+        if sys_proxy {
+            if let Err(e) = set_windows_system_proxy(true, local_port) {
+                self.log("WARN", format!("设置 Windows 系统代理失败: {e}"));
+            } else {
+                self.log(
+                    "INFO",
+                    format!("Windows 系统代理已接管 -> 127.0.0.1:{local_port}"),
+                );
+            }
+        }
+
+        self.log(
+            "INFO",
+            format!(
+                "已启动代理 [{}] | 本地端口 :{local_port} | 局域网共享: {lan_share}",
+                display_name
+            ),
+        );
+
+        *self.runtime.lock().await = Some(RunningRuntime {
+            display_name,
+            session: session_opt,
+            router,
+            backend,
+            transport: transport_opt,
+            sidecar: sidecar_slot,
+            failover_shutdown,
+            inbound,
+            tun,
+            started_at: Instant::now(),
+        });
+
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        let mut g = self.runtime.lock().await;
+        if let Some(rt) = g.take() {
+            rt.failover_shutdown.store(true, Ordering::SeqCst);
+            if let Some(t) = rt.tun {
+                t.stop();
+            }
+            if let Some(mut sc) = rt.sidecar.lock().await.take() {
+                sc.stop();
+            }
+            rt.inbound.stop();
+            if let Some(sess) = rt.session {
+                sess.close();
+            }
+            if let Some(tr) = rt.transport {
+                tr.stop();
+            }
+            let _ = set_windows_system_proxy(false, 0);
+            self.log(
+                "INFO",
+                format!("已断开 [{}] 并还原系统代理", rt.display_name),
+            );
+        }
+    }
+
+    // ---- Multi-Country Multi-Port Concurrent Scraping Mode ----
+
+    pub fn save_multi_port_bindings(
+        &self,
+        bindings: Vec<MultiPortBinding>,
+    ) -> anyhow::Result<()> {
+        let mut s = self.settings.lock();
+        s.multi_port_bindings = bindings;
+        let cloned = s.clone();
+        drop(s);
+        persist_settings(&self.config_path, &cloned)?;
+        Ok(())
+    }
+
+    pub async fn toggle_multi_port(&self, binding_id: &str, start: bool) -> anyhow::Result<()> {
+        if !start {
+            let mut mp = self.multi_ports.lock().await;
+            if let Some(running) = mp.remove(binding_id) {
+                running.inbound.stop();
+                running.session.close();
+                running.transport.stop();
+                self.log(
+                    "INFO",
+                    format!(
+                        "已停止多国采集端口 :{} ({})",
+                        running.binding.local_port, running.binding.label
+                    ),
+                );
+            }
+            return Ok(());
+        }
+
+        let (binding, node, engine_mode) = {
+            let s = self.settings.lock();
+            let b = s
+                .multi_port_bindings
+                .iter()
+                .find(|x| x.id == binding_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("多端口绑定项不存在"))?;
+            let node = s
+                .subscriptions
+                .iter()
+                .find(|x| x.id == b.target_id)
+                .map(|x| x.loca_node.clone())
+                .or_else(|| s.nodes.iter().find(|x| x.id == b.target_id).cloned())
+                .ok_or_else(|| anyhow::anyhow!("绑定的目标国家线路不存在"))?;
+            (b, node, s.engine_mode)
+        };
+
+        // Stop any existing instance on this id
+        {
+            let mut mp = self.multi_ports.lock().await;
+            if let Some(old) = mp.remove(binding_id) {
+                old.inbound.stop();
+                old.session.close();
+                old.transport.stop();
+            }
+        }
+
+        let mut node_cfg = node;
+        node_cfg.tuning.engine_mode = engine_mode;
+        let sid = rand::thread_rng().next_u64().max(1);
+        let (session, _, inc_d) =
+            LocaSession::new(sid, SessionRole::Client, node_cfg.tuning.clone());
+        let transport = ClientTransportManager::start(node_cfg.clone(), session.clone(), false);
+        // Multi-port scraping always forces Global proxy on that dedicated port!
+        let mut r_rules = RoutingRules::default();
+        r_rules.preset = RoutingPreset::Global;
+        let router = Arc::new(Router::new(r_rules, node_cfg.server_host.clone()));
+        let inbound = start_mixed_inbound_backend(
+            binding.local_port,
+            binding.lan_share,
+            ProxyBackend::loca_primary(session.clone()),
+            Some(inc_d),
+            router,
+        )
+        .await?;
+
+        self.log(
+            "INFO",
+            format!(
+                "已启动多国并发端口 :{} -> {} {}",
+                binding.local_port, binding.flag, binding.label
+            ),
+        );
+
+        self.multi_ports.lock().await.insert(
+            binding.id.clone(),
+            RunningMultiPort {
+                binding,
+                session,
+                transport,
+                inbound,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn stop_all_multi_ports(&self) {
+        let mut mp = self.multi_ports.lock().await;
+        for (_, running) in mp.drain() {
+            running.inbound.stop();
+            running.session.close();
+            running.transport.stop();
+        }
+    }
+
+    pub async fn switch_engine_mode(&self, mode: EngineMode) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock();
+            s.engine_mode = mode;
+            persist_settings(&self.config_path, &s)?;
+        }
+        let g = self.runtime.lock().await;
+        if let Some(rt) = g.as_ref() {
+            if let Some(sess) = &rt.session {
+                sess.set_engine_mode(mode);
+            }
+            self.log("INFO", format!("已实时切换传输引擎策略 -> {mode:?}"));
+        }
+        Ok(())
+    }
+
+    pub async fn set_preset(&self, preset_name: &str) -> anyhow::Result<()> {
+        let tuning = match preset_name {
+            "tiktok_live" => ProtocolTuning::preset_tiktok_live(),
+            "ultra_low_latency" => ProtocolTuning::preset_ultra_low_latency(),
+            "pure_tcp_stealth" => ProtocolTuning::preset_pure_tcp_stealth(),
+            _ => ProtocolTuning::preset_evening_balanced(),
+        };
+        self.switch_engine_mode(tuning.engine_mode).await
+    }
+
+    pub async fn probe_node(&self, node_id: &str) -> ProbeResult {
+        let node_opt = {
+            let s = self.settings.lock();
+            s.subscriptions
+                .iter()
+                .find(|x| x.id == node_id)
+                .map(|x| x.loca_node.clone())
+                .or_else(|| s.nodes.iter().find(|n| n.id == node_id).cloned())
+        };
+        let Some(node) = node_opt else {
+            return ProbeResult {
+                node_id: node_id.to_string(),
+                ok: false,
+                tcp_rtt_ms: None,
+                udp_rtt_ms: None,
+                exit_ip: None,
+                error: Some("节点不存在".into()),
+            };
+        };
+
+        let sid = rand::thread_rng().next_u64().max(1);
+        let master_key = node.master_key();
+
+        let t0 = Instant::now();
+        let tcp_res = StealthTcpCarrier::connect_client(
+            1,
+            &format!("{}:{}", node.server_host, node.tcp_port),
+            sid,
+            master_key,
+            &node.camouflage,
+            node.tuning.anytls_padding,
+            false,
+        )
+        .await;
+        let tcp_rtt_ms = tcp_res
+            .as_ref()
+            .ok()
+            .map(|_| t0.elapsed().as_millis() as u64);
+
+        let t1 = Instant::now();
+        let udp_rtt_ms = match tokio::net::lookup_host(format!(
+            "{}:{}",
+            node.server_host, node.udp_port
+        ))
+        .await
+        {
+            Ok(mut addrs) => {
+                if let Some(addr) = addrs.next() {
+                    TurboUdpCarrier::connect_client(
+                        2,
+                        addr,
+                        sid,
+                        master_key,
+                        &node.camouflage,
+                        node.tuning.congestion.clone(),
+                        false,
+                    )
+                    .await
+                    .ok()
+                    .map(|c| {
+                        c.close();
+                        t1.elapsed().as_millis() as u64
+                    })
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
+        let mut exit_ip = None;
+        let mut err_msg = None;
+        match tcp_res {
+            Ok(carrier) => {
+                let (sess, _, _) =
+                    LocaSession::new(sid, SessionRole::Client, node.tuning.clone());
+                sess.attach_carrier(carrier);
+                if let Ok(mut s) = sess
+                    .open_tcp_stream(TargetAddr::Domain("api.ipify.org".into(), 80))
+                    .await
+                {
+                    let req = b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n";
+                    if s.write_all(req).await.is_ok() {
+                        let mut resp = vec![0u8; 512];
+                        if let Ok(Ok(n)) =
+                            tokio::time::timeout(Duration::from_secs(4), s.read(&mut resp)).await
+                        {
+                            let body = String::from_utf8_lossy(&resp[..n]);
+                            if let Some((_, ip_part)) = body.split_once("\r\n\r\n") {
+                                let clean = ip_part.trim().to_string();
+                                if !clean.is_empty() && clean.len() <= 45 {
+                                    exit_ip = Some(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+                sess.close();
+            }
+            Err(e) => {
+                err_msg = Some(e.to_string());
+            }
+        }
+
+        let ok = tcp_rtt_ms.is_some() || udp_rtt_ms.is_some();
+        self.log(
+            if ok { "INFO" } else { "WARN" },
+            format!(
+                "测速 [{}]: TCP={:?}ms UDP={:?}ms 出口IP={:?}",
+                node.name, tcp_rtt_ms, udp_rtt_ms, exit_ip
+            ),
+        );
+
+        ProbeResult {
+            node_id: node.id,
+            ok,
+            tcp_rtt_ms,
+            udp_rtt_ms,
+            exit_ip,
+            error: err_msg,
+        }
+    }
+
+    pub async fn snapshot(&self) -> DashboardSnapshot {
+        let s = self.settings.lock().clone();
+        let logs: Vec<LogEntry> = self.logs.lock().iter().cloned().collect();
+        let active_subscription = s.active_node_id.as_deref().and_then(|aid| {
+            s.subscriptions.iter().find(|x| x.id == aid).map(|sub| {
+                ActiveSubscriptionSummary {
+                    id: sub.id.clone(),
+                    name: sub.name.clone(),
+                    flag: sub.flag.clone(),
+                    country_code: sub.country_code.clone(),
+                    status: sub.status.clone(),
+                    status_message: sub.status_message.clone(),
+                    expires_at: sub.expires_at,
+                    remaining_days: sub.remaining_days,
+                    quota_bytes: sub.quota_bytes,
+                    used_up_bytes: sub.used_up_bytes,
+                    used_down_bytes: sub.used_down_bytes,
+                    masked_endpoint: sub.masked_endpoint.clone(),
+                    outbound_mode: sub.outbound_mode.clone(),
+                    has_vless_backup: sub.vless_uri.is_some(),
+                    has_hy2_backup: sub.hy2_uri.is_some(),
+                }
+            })
+        });
+
+        let g = self.runtime.lock().await;
+        let (
+            running,
+            active_node_name,
+            active_protocol_label,
+            failover_to_sidecar,
+            reject_reason,
+            tun_active,
+            uptime_secs,
+            telemetry,
+            lan_devices,
+            direct_hits,
+            proxy_hits,
+        ) = if let Some(rt) = g.as_ref() {
+            let (dh, ph) = rt.router.stats();
+            (
+                true,
+                Some(rt.display_name.clone()),
+                rt.backend.label(),
+                rt.backend.is_fallback_active(),
+                rt.transport.as_ref().and_then(|t| t.reject_reason()),
+                rt.tun.is_some(),
+                rt.started_at.elapsed().as_secs(),
+                rt.session.as_ref().map(|sess| sess.telemetry()),
+                rt.inbound.lan_tracker.snapshot(),
+                dh,
+                ph,
+            )
+        } else {
+            (
+                false,
+                None,
+                "待机".into(),
+                false,
+                None,
+                false,
+                0,
+                None,
+                Vec::new(),
+                0,
+                0,
+            )
+        };
+        drop(g);
+
+        // Multi-port statuses
+        let mp_guard = self.multi_ports.lock().await;
+        let multi_ports: Vec<MultiPortStatus> = s
+            .multi_port_bindings
+            .iter()
+            .map(|b| {
+                if let Some(run) = mp_guard.get(&b.id) {
+                    let tele = run.session.telemetry();
+                    MultiPortStatus {
+                        id: b.id.clone(),
+                        target_id: b.target_id.clone(),
+                        label: b.label.clone(),
+                        flag: b.flag.clone(),
+                        local_port: b.local_port,
+                        lan_share: b.lan_share,
+                        running: true,
+                        active_engine: tele.active_engine,
+                        rx_bps: tele.rx_bps,
+                        tx_bps: tele.tx_bps,
+                        active_streams: tele.active_streams,
+                        reject_reason: run.transport.reject_reason(),
+                    }
+                } else {
+                    MultiPortStatus {
+                        id: b.id.clone(),
+                        target_id: b.target_id.clone(),
+                        label: b.label.clone(),
+                        flag: b.flag.clone(),
+                        local_port: b.local_port,
+                        lan_share: b.lan_share,
+                        running: false,
+                        active_engine: "未启动".into(),
+                        rx_bps: 0,
+                        tx_bps: 0,
+                        active_streams: 0,
+                        reject_reason: None,
+                    }
+                }
+            })
+            .collect();
+        drop(mp_guard);
+
+        let (sidecar_xray_ready, sidecar_hy2_ready) = sidecar_availability();
+        let remark = active_node_name.as_deref().unwrap_or("LocaProxy-LAN");
+        let shadowrocket_lan = build_shadowrocket_lan_info(s.local_port, remark);
+
+        DashboardSnapshot {
+            running,
+            active_node_name,
+            active_protocol_label,
+            failover_to_sidecar,
+            reject_reason,
+            active_subscription,
+            local_port: s.local_port,
+            lan_share: s.lan_share,
+            system_proxy: s.system_proxy,
+            tun_active,
+            routing_preset: s.routing.preset,
+            direct_hits,
+            proxy_hits,
+            cn_cidr_count: cn_cidr_range_count(),
+            uptime_secs,
+            telemetry,
+            lan_devices,
+            shadowrocket_lan,
+            sidecar_xray_ready,
+            sidecar_hy2_ready,
+            multi_ports,
+            recent_logs: logs,
+        }
+    }
+}
+
+fn push_log(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: &str, msg: impl Into<String>) {
+    let entry = LogEntry {
+        ts_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        level: level.to_string(),
+        message: msg.into(),
+    };
+    let mut g = logs.lock();
+    if g.len() >= MAX_LOG_ENTRIES {
+        g.pop_front();
+    }
+    g.push_back(entry);
+}
+
+fn persist_settings(path: &Path, settings: &AppSettings) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(settings)?)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn set_windows_system_proxy(enable: bool, port: u16) -> anyhow::Result<()> {
+    use std::process::Command;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    if enable {
+        Command::new("reg")
+            .args([
+                "add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f",
+            ])
+            .output()?;
+        Command::new("reg")
+            .args([
+                "add",
+                key,
+                "/v",
+                "ProxyServer",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("127.0.0.1:{port}"),
+                "/f",
+            ])
+            .output()?;
+        Command::new("reg")
+            .args([
+                "add",
+                key,
+                "/v",
+                "ProxyOverride",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "localhost;127.*;10.*;172.16.*;192.168.*;<local>",
+                "/f",
+            ])
+            .output()?;
+    } else {
+        Command::new("reg")
+            .args([
+                "add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f",
+            ])
+            .output()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_system_proxy(_enable: bool, _port: u16) -> anyhow::Result<()> {
+    Ok(())
+}

@@ -1,0 +1,319 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rand::Rng;
+use tokio::net::lookup_host;
+use tracing::{debug, info, warn};
+
+use loca_proto::{
+    Carrier, CarrierHealth, CarrierKind, EngineMode, LocaSession, NodeConfig, ProtoError,
+};
+
+use crate::tcp_carrier::StealthTcpCarrier;
+use crate::udp_carrier::TurboUdpCarrier;
+
+/// Supervises both `TurboUdpCarrier` (with loss-triggered smart port hopping)
+/// and `StealthTcpPool` (N concurrent rotated TLS 1.3 stripes) for a client `LocaSession`.
+pub struct ClientTransportManager {
+    shutdown: Arc<AtomicBool>,
+    last_reject_reason: Arc<Mutex<Option<String>>>,
+}
+
+impl ClientTransportManager {
+    pub fn start(
+        node: NodeConfig,
+        session: LocaSession,
+        allow_insecure_cert_for_test: bool,
+    ) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let last_reject_reason = Arc::new(Mutex::new(None));
+        let next_cid = Arc::new(AtomicU32::new(100));
+
+        // 1. StealthTcpPool supervisor (runs in AutoAdaptive, TikTokLivePriority, MultiTcpStealth)
+        {
+            let node = node.clone();
+            let session = session.clone();
+            let shutdown = shutdown.clone();
+            let next_cid = next_cid.clone();
+            let rej = last_reject_reason.clone();
+            tokio::spawn(async move {
+                supervise_tcp_pool(
+                    node,
+                    session,
+                    shutdown,
+                    next_cid,
+                    rej,
+                    allow_insecure_cert_for_test,
+                )
+                .await;
+            });
+        }
+
+        // 2. TurboUdpCarrier + Smart Loss-Triggered Port Hopper supervisor
+        {
+            let node = node.clone();
+            let session = session.clone();
+            let shutdown = shutdown.clone();
+            let next_cid = next_cid.clone();
+            let rej = last_reject_reason.clone();
+            tokio::spawn(async move {
+                supervise_udp_carrier(
+                    node,
+                    session,
+                    shutdown,
+                    next_cid,
+                    rej,
+                    allow_insecure_cert_for_test,
+                )
+                .await;
+            });
+        }
+
+        Self {
+            shutdown,
+            last_reject_reason,
+        }
+    }
+
+    pub fn reject_reason(&self) -> Option<String> {
+        self.last_reject_reason.lock().clone()
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ClientTransportManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn supervise_tcp_pool(
+    node: NodeConfig,
+    session: LocaSession,
+    shutdown: Arc<AtomicBool>,
+    next_cid: Arc<AtomicU32>,
+    last_reject_reason: Arc<Mutex<Option<String>>>,
+    allow_insecure_cert_for_test: bool,
+) {
+    let master_key = node.master_key();
+    let server_addr = format!("{}:{}", node.server_host, node.tcp_port);
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) || session.is_closed() {
+            break;
+        }
+        let mode = session.pool().mode();
+        let desired_stripes = match mode {
+            EngineMode::UdpTurbo => 0,
+            EngineMode::MultiTcpStealth => node.tuning.tcp_stripe_count.max(1),
+            EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority => {
+                node.tuning.tcp_stripe_count.max(2)
+            }
+        };
+
+        let snap = session.pool().snapshot();
+        let active_tcps: Vec<_> = snap
+            .carriers
+            .iter()
+            .filter(|c| {
+                c.kind == CarrierKind::StealthTcp
+                    && !matches!(c.health, CarrierHealth::Dead | CarrierHealth::Draining)
+            })
+            .collect();
+
+        // Smooth connection rotation:
+        // 1. Evade long-lived flow fingerprinting / token buckets (bytes or age)
+        // 2. ECMP Auto-Rehash: silently drain & replace any stripe hashed onto a slow ECMP path!
+        let rotate_bytes = node.tuning.tcp_rotate_mb.saturating_mul(1024 * 1024);
+        let rotate_secs = node.tuning.tcp_rotate_secs;
+        let slow_stragglers = session.pool().slow_tcp_stragglers();
+        for c in &active_tcps {
+            let over_bytes = rotate_bytes > 0 && (c.tx_bytes + c.rx_bytes) >= rotate_bytes;
+            let over_age = rotate_secs > 0 && c.age_secs >= rotate_secs;
+            let is_slow_ecmp = slow_stragglers.contains(&c.id);
+            if (over_bytes || over_age || is_slow_ecmp) && active_tcps.len() >= 2 {
+                debug!(
+                    "Rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
+                    c.id, c.age_secs, c.srtt_ms, is_slow_ecmp
+                );
+                session.pool().mark_draining(c.id);
+                let sess_drain = session.clone();
+                let cid_drain = c.id;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    sess_drain.kill_carrier(cid_drain);
+                });
+                break; // rotate one at a time smoothly
+            }
+        }
+
+        let deficit = desired_stripes.saturating_sub(active_tcps.len());
+        if deficit > 0 {
+            let mut tasks = Vec::with_capacity(deficit);
+            for _ in 0..deficit {
+                let cid = next_cid.fetch_add(1, Ordering::Relaxed);
+                let addr = server_addr.clone();
+                let camo = node.camouflage.clone();
+                let sid = session.session_id();
+                let pad = node.tuning.anytls_padding;
+                tasks.push(tokio::spawn(async move {
+                    StealthTcpCarrier::connect_client(
+                        cid,
+                        &addr,
+                        sid,
+                        master_key,
+                        &camo,
+                        pad,
+                        allow_insecure_cert_for_test,
+                    )
+                    .await
+                }));
+            }
+            let mut rejected_now = false;
+            for t in tasks {
+                match t.await {
+                    Ok(Ok(carrier)) => {
+                        *last_reject_reason.lock() = None;
+                        info!("Attached StealthTCP carrier {}", carrier.label());
+                        session.attach_carrier(carrier);
+                    }
+                    Ok(Err(e)) => {
+                        if let Some(ProtoError::LineRejected(msg)) = e.downcast_ref::<ProtoError>() {
+                            warn!("StealthTCP rejected by server: {msg}");
+                            *last_reject_reason.lock() = Some(msg.clone());
+                            rejected_now = true;
+                        } else {
+                            warn!("StealthTCP connect failed: {e}");
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if rejected_now {
+                // Slow retry when line is expired/disabled so admin renewal recovers automatically without spamming
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+}
+
+async fn supervise_udp_carrier(
+    node: NodeConfig,
+    session: LocaSession,
+    shutdown: Arc<AtomicBool>,
+    next_cid: Arc<AtomicU32>,
+    last_reject_reason: Arc<Mutex<Option<String>>>,
+    allow_insecure_cert_for_test: bool,
+) {
+    let master_key = node.master_key();
+    let mut current_udp_port = node.udp_port;
+    let mut last_hop_at = Instant::now();
+    let mut backoff_ms: u64 = 500;
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) || session.is_closed() {
+            break;
+        }
+        let mode = session.pool().mode();
+        if mode == EngineMode::MultiTcpStealth {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+
+        let snap = session.pool().snapshot();
+        let active_udps: Vec<_> = snap
+            .carriers
+            .iter()
+            .filter(|c| {
+                c.kind == CarrierKind::TurboUdp
+                    && !matches!(c.health, CarrierHealth::Dead | CarrierHealth::Draining)
+            })
+            .collect();
+
+        let needs_loss_hop = node.tuning.udp_hop_range.is_some()
+            && active_udps
+                .iter()
+                .any(|c| c.health == CarrierHealth::Throttled)
+            && last_hop_at.elapsed() >= Duration::from_secs(15);
+
+        let needs_periodic_hop = node.tuning.udp_hop_range.is_some()
+            && node.tuning.udp_hop_interval_secs > 0
+            && last_hop_at.elapsed() >= Duration::from_secs(node.tuning.udp_hop_interval_secs);
+
+        if active_udps.is_empty() || needs_loss_hop || needs_periodic_hop {
+            if let Some((start, end)) = node.tuning.udp_hop_range {
+                if needs_loss_hop || needs_periodic_hop {
+                    let mut rng = rand::thread_rng();
+                    current_udp_port = rng.gen_range(start..=end);
+                    info!("Port hopping TurboUDP to port {current_udp_port}");
+                }
+            }
+
+            let target_host = format!("{}:{}", node.server_host, current_udp_port);
+            let resolved: Option<SocketAddr> = match lookup_host(&target_host).await {
+                Ok(mut iter) => iter.next(),
+                Err(e) => {
+                    warn!("DNS resolve failed for {target_host}: {e}");
+                    None
+                }
+            };
+
+            if let Some(sock_addr) = resolved {
+                let cid = next_cid.fetch_add(1, Ordering::Relaxed);
+                match TurboUdpCarrier::connect_client(
+                    cid,
+                    sock_addr,
+                    session.session_id(),
+                    master_key,
+                    &node.camouflage,
+                    node.tuning.congestion.clone(),
+                    allow_insecure_cert_for_test,
+                )
+                .await
+                {
+                    Ok(carrier) => {
+                        *last_reject_reason.lock() = None;
+                        info!("Attached TurboUDP carrier {}", carrier.label());
+                        let old_ids: Vec<u32> = active_udps.iter().map(|c| c.id).collect();
+                        session.attach_carrier(carrier);
+                        last_hop_at = Instant::now();
+                        backoff_ms = 500;
+
+                        // Smoothly drain old UDP carrier after new port warms up
+                        for old_id in old_ids {
+                            session.pool().mark_draining(old_id);
+                            let sess_drain = session.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                sess_drain.kill_carrier(old_id);
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ProtoError::LineRejected(msg)) = e.downcast_ref::<ProtoError>() {
+                            warn!("TurboUDP rejected by server: {msg}");
+                            *last_reject_reason.lock() = Some(msg.clone());
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                            continue;
+                        }
+                        warn!("TurboUDP connect to {sock_addr} failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(8_000);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}

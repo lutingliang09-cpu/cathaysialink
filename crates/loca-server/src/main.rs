@@ -1,0 +1,789 @@
+mod orchestrator;
+mod outbound;
+mod panel;
+mod store;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use clap::Parser;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use loca_proto::congestion::CongestionConfig;
+use loca_proto::{
+    LocaSession, ProtocolTuning, SessionRole, TargetAddr, UpstreamProxyConfig,
+};
+use loca_transport::{
+    accept_server_quic_multi, accept_server_tcp_multi, build_quic_server_endpoint,
+    build_server_tls_config, generate_self_signed_cert, load_pem_cert_and_key, AcceptedQuic,
+    AcceptedTcp, ReplayGuard, TenantStatus,
+};
+
+use crate::orchestrator::Orchestrator;
+use crate::panel::{build_panel_router, PanelSharedState};
+use crate::store::{hash_password, random_urlsafe, unix_now_secs, PanelDb};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "loca-server",
+    version,
+    about = "LocaProxy v2.0 Enterprise VPS Server (LocaProto v1.3 + LocaPanel + Xray/Hysteria2 Orchestrator)"
+)]
+struct Args {
+    /// Directory containing `panel_db.json` and managed `runtime/` configs
+    #[arg(long, default_value = "/etc/locaproxy")]
+    data_dir: PathBuf,
+
+    /// Optional explicit path to `panel_db.json` (overrides `<data_dir>/panel_db.json`)
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Initialize `panel_db.json`, print LocaPanel URL & initial admin password, and exit
+    #[arg(long)]
+    init: bool,
+
+    /// Backward-compatible alias for `--init`
+    #[arg(long)]
+    gen_config: bool,
+
+    /// Override public IP/host when initializing or printing URIs
+    #[arg(long)]
+    public_host: Option<String>,
+
+    /// Override LocaPanel listen port when initializing (default 20530)
+    #[arg(long)]
+    panel_port: Option<u16>,
+
+    /// Print LocaPanel login URL, base path, and configured Country Lines, then exit
+    #[arg(long)]
+    panel_info: bool,
+
+    /// Reset the LocaPanel admin password from CLI and exit
+    #[arg(long)]
+    reset_admin: Option<String>,
+
+    /// Print the first active line's `loca://` share URI and exit
+    #[arg(long)]
+    print_uri: bool,
+
+    /// Run headless without starting the LocaPanel HTTP Web UI
+    #[arg(long)]
+    no_panel: bool,
+}
+
+struct LineTrafficCounter {
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+/// Real-time zero-overhead byte-counting wrapper around outbound `TcpStream`.
+/// Guarantees accurate live traffic accounting even on 2-hour TikTok Live streams or abrupt client resets!
+struct CountingTcpStream {
+    inner: TcpStream,
+    counter: Arc<LineTrafficCounter>,
+}
+
+impl AsyncRead for CountingTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            if delta > 0 {
+                self.counter.down.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for CountingTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.counter.up.fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl LineTrafficCounter {
+    fn new() -> Self {
+        Self {
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+        }
+    }
+
+    fn drain(&self) -> (u64, u64) {
+        (
+            self.up.swap(0, Ordering::Relaxed),
+            self.down.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+struct ManagedSession {
+    line_id: String,
+    session: LocaSession,
+    last_activity: Mutex<Instant>,
+}
+
+struct ServerRuntime {
+    panel: Arc<PanelSharedState>,
+    replay_guard: Arc<ReplayGuard>,
+    sessions: Arc<DashMap<u64, Arc<ManagedSession>>>,
+    line_counters: Arc<DashMap<String, Arc<LineTrafficCounter>>>,
+    next_cid: AtomicU32,
+}
+
+impl ServerRuntime {
+    fn counter_for(&self, line_id: &str) -> Arc<LineTrafficCounter> {
+        if let Some(c) = self.line_counters.get(line_id) {
+            return c.clone();
+        }
+        let c = Arc::new(LineTrafficCounter::new());
+        self.line_counters.insert(line_id.to_string(), c.clone());
+        c
+    }
+
+    #[allow(dead_code)]
+    fn resolve_line_outbound(&self, line_id: &str) -> Result<UpstreamProxyConfig, TenantStatus> {
+        let now = unix_now_secs();
+        let db = self.panel.db.read();
+        let Some(line) = db.find_line(line_id) else {
+            return Err(TenantStatus::Disabled);
+        };
+        let st = line.evaluate_status(now);
+        if st != TenantStatus::Active {
+            return Err(st);
+        }
+        Ok(line.outbound.clone())
+    }
+
+    fn get_or_create_session(&self, line_id: String, session_id: u64) -> LocaSession {
+        if let Some(existing) = self.sessions.get(&session_id) {
+            *existing.last_activity.lock() = Instant::now();
+            return existing.session.clone();
+        }
+
+        let target_mbps = self.panel.db.read().server.target_bandwidth_mbps;
+        let mut tuning = ProtocolTuning::preset_tiktok_live();
+        tuning.congestion.target_bps = (target_mbps.max(10) * 1_000_000) / 8;
+        let (session, mut inc_streams, mut inc_dgrams) =
+            LocaSession::new(session_id, SessionRole::Server, tuning);
+
+        let managed = Arc::new(ManagedSession {
+            line_id: line_id.clone(),
+            session: session.clone(),
+            last_activity: Mutex::new(Instant::now()),
+        });
+        self.sessions.insert(session_id, managed.clone());
+
+        // Spawn outbound TCP stream handler: resolves `line.outbound` LIVE on every dial so
+        // editing a Country Line's residential IP in LocaPanel hot-applies with ZERO reconnects!
+        let panel_ref = self.panel.clone();
+        let counter = self.counter_for(&line_id);
+        let lid_tcp = line_id.clone();
+        let managed_tcp = managed.clone();
+        tokio::spawn(async move {
+            while let Some(mut inc) = inc_streams.recv().await {
+                *managed_tcp.last_activity.lock() = Instant::now();
+                let p = panel_ref.clone();
+                let c = counter.clone();
+                let lid = lid_tcp.clone();
+                let m = managed_tcp.clone();
+                tokio::spawn(async move {
+                    let outbound_cfg = {
+                        let now = unix_now_secs();
+                        let db = p.db.read();
+                        match db.find_line(&lid) {
+                            Some(line) if line.evaluate_status(now) == TenantStatus::Active => {
+                                line.outbound.clone()
+                            }
+                            _ => {
+                                debug!("Rejected new TCP stream on inactive line {lid}");
+                                return;
+                            }
+                        }
+                    };
+                    debug!("Line {lid} session {session_id:#x} dial TCP -> {}", inc.target);
+                    match outbound::dial_outbound_tcp(&inc.target, &outbound_cfg).await {
+                        Ok(remote) => {
+                            let mut counted = CountingTcpStream {
+                                inner: remote,
+                                counter: c,
+                            };
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut inc.stream,
+                                &mut counted,
+                                64 * 1024,
+                                64 * 1024,
+                            )
+                            .await;
+                            *m.last_activity.lock() = Instant::now();
+                        }
+                        Err(e) => {
+                            debug!("Line {lid} outbound TCP dial {} failed: {e}", inc.target);
+                        }
+                    }
+                });
+            }
+        });
+
+        // Spawn Full-Cone UDP datagram handler (remote DNS, zero DNS leak + traffic accounting!)
+        let session_udp = session.clone();
+        let counter_udp = self.counter_for(&line_id);
+        let managed_udp = managed;
+        tokio::spawn(async move {
+            let udp_nat: Arc<DashMap<u32, Arc<UdpSocket>>> = Arc::new(DashMap::new());
+            while let Some(dg) = inc_dgrams.recv().await {
+                *managed_udp.last_activity.lock() = Instant::now();
+                counter_udp
+                    .up
+                    .fetch_add(dg.payload.len() as u64, Ordering::Relaxed);
+                let sock = if let Some(s) = udp_nat.get(&dg.stream_id) {
+                    s.clone()
+                } else {
+                    match UdpSocket::bind("0.0.0.0:0").await {
+                        Ok(s) => {
+                            let arc_s = Arc::new(s);
+                            udp_nat.insert(dg.stream_id, arc_s.clone());
+                            let read_s = arc_s.clone();
+                            let reply_sess = session_udp.clone();
+                            let nat_map = udp_nat.clone();
+                            let c_reply = counter_udp.clone();
+                            let sid = dg.stream_id;
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 2048];
+                                loop {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(60),
+                                        read_s.recv_from(&mut buf),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok((n, src))) => {
+                                            c_reply.down.fetch_add(n as u64, Ordering::Relaxed);
+                                            let addr = match src {
+                                                SocketAddr::V4(v4) => {
+                                                    TargetAddr::Ipv4(*v4.ip(), v4.port())
+                                                }
+                                                SocketAddr::V6(v6) => {
+                                                    TargetAddr::Ipv6(*v6.ip(), v6.port())
+                                                }
+                                            };
+                                            if reply_sess
+                                                .send_datagram(
+                                                    sid,
+                                                    addr,
+                                                    Bytes::copy_from_slice(&buf[..n]),
+                                                )
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                nat_map.remove(&sid);
+                            });
+                            arc_s
+                        }
+                        Err(_) => continue,
+                    }
+                };
+
+                let target_str = dg.target.to_string();
+                tokio::spawn(async move {
+                    if let Ok(mut addrs) = lookup_host(&target_str).await {
+                        if let Some(dest) = addrs.next() {
+                            let _ = sock.send_to(&dg.payload, dest).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        info!("Created multi-tenant LocaSession {session_id:#x} for line={line_id}");
+        session
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "loca_server=info,loca_transport=info,loca_proto=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    let db_path = args
+        .config
+        .clone()
+        .unwrap_or_else(|| args.data_dir.join("panel_db.json"));
+    let data_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| args.data_dir.clone());
+    std::fs::create_dir_all(&data_dir)?;
+
+    let orchestrator = Arc::new(Orchestrator::new(&data_dir));
+    let (mut db, initial_pw) = PanelDb::load_or_create(&db_path, args.public_host.clone())?;
+    let mut dirty = false;
+
+    if let Some(host) = &args.public_host {
+        if db.admin.public_host != *host {
+            db.admin.public_host = host.clone();
+            dirty = true;
+        }
+    }
+    if let Some(pp) = args.panel_port {
+        let listen = format!("0.0.0.0:{pp}");
+        if db.admin.listen_addr != listen {
+            db.admin.listen_addr = listen;
+            dirty = true;
+        }
+    }
+    if orchestrator.ensure_crypto_materials(&mut db) {
+        dirty = true;
+    }
+
+    // Handle `--reset-admin <NEW_PW>`
+    if let Some(new_pw) = args.reset_admin {
+        let salt = random_urlsafe(16);
+        db.admin.password_hash = hash_password(&new_pw, &salt);
+        db.admin.password_salt = salt;
+        db.save_atomic(&db_path)?;
+        println!("Admin password updated successfully.");
+        println!("Panel URL : {}", db.admin.login_url());
+        println!("Username  : {}", db.admin.username);
+        return Ok(());
+    }
+
+    if dirty {
+        db.save_atomic(&db_path)?;
+    }
+
+    // Handle `--init` / `--gen-config`
+    if args.init || args.gen_config {
+        println!("================================================================");
+        println!("  LocaPanel v2.0 初始化完成！");
+        println!("================================================================");
+        println!("  数据库文件 : {}", db_path.display());
+        println!("  面板地址   : {}", db.admin.login_url());
+        println!("  管理员账号 : {}", db.admin.username);
+        if let Some(pw) = initial_pw {
+            println!("  初始密码   : {pw}");
+        } else {
+            println!("  初始密码   : (已存在旧数据库，如需重置请运行 --reset-admin <新密码>)");
+        }
+        if let Some(first) = db.lines.first() {
+            if let Ok(uri) = db.build_loca_uri(first) {
+                println!("  默认线路   : {uri}");
+            }
+        }
+        return Ok(());
+    }
+
+    if args.panel_info {
+        let now = unix_now_secs();
+        println!("Panel URL : {}", db.admin.login_url());
+        println!("Base Path : {}", db.admin.base_path);
+        println!("Username  : {}", db.admin.username);
+        println!("PublicHost: {}", db.admin.public_host);
+        println!(
+            "Ports     : LocaProto TCP/UDP :{} | VLESS TCP :{} | Hy2 UDP :{}",
+            db.server.loca_tcp_port, db.server.vless_port, db.server.hy2_port
+        );
+        println!("Lines ({}):", db.lines.len());
+        for l in &db.lines {
+            println!(
+                "  - [{}] {} {} ({}) | used={:.2}GB | desktop_sub={}",
+                l.status_label(now),
+                l.flag,
+                l.name,
+                l.id,
+                l.used_total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                db.build_desktop_sub_url(l)
+            );
+        }
+        return Ok(());
+    }
+
+    if args.print_uri {
+        let now = unix_now_secs();
+        let line = db
+            .lines
+            .iter()
+            .find(|l| l.evaluate_status(now) == TenantStatus::Active)
+            .or_else(|| db.lines.first())
+            .ok_or_else(|| anyhow::anyhow!("no country lines configured"))?;
+        println!("{}", db.build_loca_uri(line)?);
+        return Ok(());
+    }
+
+    if let Some(pw) = initial_pw {
+        info!("================================================================");
+        info!("  FIRST BOOT — LocaPanel Credentials (save securely!)");
+        info!("  Panel URL : {}", db.admin.login_url());
+        info!("  Username  : {}", db.admin.username);
+        info!("  Password  : {pw}");
+        info!("================================================================");
+    }
+
+    // Load certificates for LocaProto TCP + QUIC
+    let (udp_certs, udp_key, tcp_tls_acceptor) = if db.server.camo_mode == "own_cert" {
+        let cert_path = db
+            .server
+            .cert_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("camo_mode=own_cert requires cert_path"))?;
+        let key_path = db
+            .server
+            .key_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("camo_mode=own_cert requires key_path"))?;
+        let (certs, key, pin) = load_pem_cert_and_key(Path::new(cert_path), Path::new(key_path))?;
+        db.server.udp_cert_pin_sha256 = Some(pin.clone());
+        let tcp_tls = build_server_tls_config(
+            certs.clone(),
+            key.clone_key(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )?;
+        info!("Loaded OwnCert PEM from {cert_path} (SHA256 pin: {pin})");
+        (certs, key, Some(TlsAcceptor::from(Arc::new(tcp_tls))))
+    } else {
+        let sni = db
+            .server
+            .decoy_host
+            .split(':')
+            .next()
+            .unwrap_or("www.microsoft.com");
+        let rt_dir = data_dir.join("runtime");
+        let _ = std::fs::create_dir_all(&rt_dir);
+        let loca_cert_pem = rt_dir.join("loca_udp_cert.pem");
+        let loca_key_pem = rt_dir.join("loca_udp_key.pem");
+        if !loca_cert_pem.exists() || !loca_key_pem.exists() {
+            if let Ok(certified) = rcgen::generate_simple_self_signed(vec![sni.to_string()]) {
+                let _ = std::fs::write(&loca_cert_pem, certified.cert.pem());
+                let _ = std::fs::write(&loca_key_pem, certified.key_pair.serialize_pem());
+            }
+        }
+        let (certs, key, pin) = if loca_cert_pem.exists() && loca_key_pem.exists() {
+            load_pem_cert_and_key(&loca_cert_pem, &loca_key_pem)?
+        } else {
+            let (c, k, p) = generate_self_signed_cert(sni)?;
+            (vec![c], k, p)
+        };
+        if db.server.udp_cert_pin_sha256.as_deref() != Some(pin.as_str()) {
+            db.server.udp_cert_pin_sha256 = Some(pin.clone());
+            let _ = db.save_atomic(&db_path);
+        }
+        info!(
+            "Running BorrowDecoy mode (decoy={}) | Persistent UDP Cert Pin: {pin}",
+            db.server.decoy_host
+        );
+        (certs, key, None)
+    };
+
+    let sessions: Arc<DashMap<u64, Arc<ManagedSession>>> = Arc::new(DashMap::new());
+    let line_counters: Arc<DashMap<String, Arc<LineTrafficCounter>>> = Arc::new(DashMap::new());
+
+    let sessions_for_live = sessions.clone();
+    let live_sessions_fn: Arc<dyn Fn() -> HashMap<String, usize> + Send + Sync> =
+        Arc::new(move || {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for entry in sessions_for_live.iter() {
+                *counts.entry(entry.value().line_id.clone()).or_insert(0) += 1;
+            }
+            counts
+        });
+
+    let sessions_for_kick = sessions.clone();
+    let kick_line_fn: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |target_line_id: &str| {
+        let sids: Vec<u64> = sessions_for_kick
+            .iter()
+            .filter(|e| e.value().line_id == target_line_id)
+            .map(|e| *e.key())
+            .collect();
+        for sid in sids {
+            if let Some((_, m)) = sessions_for_kick.remove(&sid) {
+                m.session.close();
+                info!("Kicked active session {sid:#x} for line {target_line_id}");
+            }
+        }
+    });
+
+    let reload_notify = Arc::new(Notify::new());
+    let panel_state = Arc::new(PanelSharedState {
+        db: RwLock::new(db.clone()),
+        db_path: db_path.clone(),
+        orchestrator: orchestrator.clone(),
+        reload_notify: reload_notify.clone(),
+        live_sessions_fn,
+        kick_line_fn,
+    });
+
+    // Initial sync of Xray + Hysteria2 + Linux UDP port hopping!
+    orchestrator.sync(&db).await;
+
+    let runtime = Arc::new(ServerRuntime {
+        panel: panel_state.clone(),
+        replay_guard: Arc::new(ReplayGuard::new()),
+        sessions: sessions.clone(),
+        line_counters: line_counters.clone(),
+        next_cid: AtomicU32::new(1),
+    });
+
+    // Background Task 1: 10s Unified 3-Protocol Traffic Accounting + Expiry/Quota Enforcer
+    {
+        let rt = runtime.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            let mut prev_active: HashMap<String, bool> = HashMap::new();
+            loop {
+                tick.tick().await;
+                let db_snap = rt.panel.db.read().clone();
+                let sidecar_deltas = rt.panel.orchestrator.poll_sidecar_traffic(&db_snap).await;
+
+                // Drain LocaProto per-line atomic counters
+                let mut loca_deltas: HashMap<String, (u64, u64)> = HashMap::new();
+                for entry in rt.line_counters.iter() {
+                    let (u, d) = entry.value().drain();
+                    if u > 0 || d > 0 {
+                        loca_deltas.insert(entry.key().clone(), (u, d));
+                    }
+                }
+
+                let now = unix_now_secs();
+                let mut mutated_traffic = false;
+                let mut newly_inactive: Vec<String> = Vec::new();
+                let mut need_orchestrator_sync = false;
+
+                {
+                    let mut db_w = rt.panel.db.write();
+                    for line in &mut db_w.lines {
+                        if let Some((u, d)) = loca_deltas.get(&line.id) {
+                            line.used_up_bytes = line.used_up_bytes.saturating_add(*u);
+                            line.used_down_bytes = line.used_down_bytes.saturating_add(*d);
+                            mutated_traffic = true;
+                        }
+                        if let Some((u, d)) = sidecar_deltas.get(&line.id) {
+                            line.used_up_bytes = line.used_up_bytes.saturating_add(*u);
+                            line.used_down_bytes = line.used_down_bytes.saturating_add(*d);
+                            mutated_traffic = true;
+                        }
+                        let is_act = line.evaluate_status(now) == TenantStatus::Active;
+                        let was_act = prev_active.insert(line.id.clone(), is_act).unwrap_or(is_act);
+                        if was_act && !is_act {
+                            newly_inactive.push(line.id.clone());
+                            need_orchestrator_sync = true;
+                        }
+                    }
+                    if mutated_traffic {
+                        if let Err(e) = db_w.save_atomic(&rt.panel.db_path) {
+                            warn!("Failed saving traffic accounting DB: {e}");
+                        }
+                    }
+                }
+
+                for lid in newly_inactive {
+                    warn!("CountryLine {lid} expired or exceeded quota -> revoking across all 3 protocols!");
+                    (rt.panel.kick_line_fn)(&lid);
+                }
+                if need_orchestrator_sync {
+                    let snap = rt.panel.db.read().clone();
+                    rt.panel.orchestrator.sync(&snap).await;
+                }
+            }
+        });
+    }
+
+    // Background Task 2: Idle Session Reaper (7x24 zero leak)
+    {
+        let sess_map = sessions.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let stale: Vec<u64> = sess_map
+                    .iter()
+                    .filter(|e| e.value().last_activity.lock().elapsed() > Duration::from_secs(600))
+                    .map(|e| *e.key())
+                    .collect();
+                for sid in stale {
+                    if let Some((_, m)) = sess_map.remove(&sid) {
+                        m.session.close();
+                        info!("Reaped idle LocaSession {sid:#x}");
+                    }
+                }
+            }
+        });
+    }
+
+    // Listener 1: LocaProto v1.3 Multi-Tenant TCP
+    let tcp_addr = format!("0.0.0.0:{}", db.server.loca_tcp_port);
+    let tcp_listener = TcpListener::bind(&tcp_addr).await?;
+    info!("LocaProto v1.3 TCP listening on {tcp_addr}");
+    let rt_tcp = runtime.clone();
+    let tcp_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, peer)) = tcp_listener.accept().await else {
+                break;
+            };
+            let rt = rt_tcp.clone();
+            let acc = tcp_tls_acceptor.clone();
+            let cid = rt.next_cid.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let (tenants, decoy, fallback, pad) = {
+                    let g = rt.panel.db.read();
+                    (
+                        g.tenant_keys(),
+                        g.server.decoy_host.clone(),
+                        g.server.fallback_web_addr.clone(),
+                        g.server.anytls_padding,
+                    )
+                };
+                match accept_server_tcp_multi(
+                    cid,
+                    sock,
+                    peer,
+                    &tenants,
+                    rt.replay_guard.clone(),
+                    acc,
+                    decoy,
+                    fallback,
+                    pad,
+                )
+                .await
+                {
+                    Ok(AcceptedTcp::Authenticated {
+                        line_id,
+                        session_id,
+                        carrier,
+                    }) => {
+                        let sess = rt.get_or_create_session(line_id.clone(), session_id);
+                        sess.attach_carrier(carrier);
+                        debug!("Attached StealthTCP carrier {cid} for line={line_id} session={session_id:#x}");
+                    }
+                    Ok(AcceptedTcp::Rejected { line_id, status }) => {
+                        info!("Rejected StealthTCP from {peer} on line={line_id}: {:?}", status);
+                    }
+                    Ok(AcceptedTcp::RelayedToDecoy) => {}
+                    Err(e) => debug!("TCP accept from {peer} failed: {e}"),
+                }
+            });
+        }
+    });
+
+    // Listener 2: LocaProto v1.3 Multi-Tenant QUIC/UDP
+    let udp_bind: SocketAddr = format!("0.0.0.0:{}", db.server.loca_udp_port).parse()?;
+    let cc_cfg = CongestionConfig {
+        target_bps: (db.server.target_bandwidth_mbps.max(10) * 1_000_000) / 8,
+        ..Default::default()
+    };
+    let quic_endpoint = build_quic_server_endpoint(udp_bind, udp_certs, udp_key, cc_cfg)?;
+    info!("LocaProto v1.3 QUIC/UDP listening on {udp_bind}");
+    let rt_udp = runtime.clone();
+    let udp_task = tokio::spawn(async move {
+        while let Some(incoming) = quic_endpoint.accept().await {
+            let rt = rt_udp.clone();
+            let cid = rt.next_cid.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let tenants = rt.panel.db.read().tenant_keys();
+                match accept_server_quic_multi(cid, incoming, &tenants, rt.replay_guard.clone())
+                    .await
+                {
+                    Ok(AcceptedQuic::Authenticated {
+                        line_id,
+                        session_id,
+                        carrier,
+                    }) => {
+                        let sess = rt.get_or_create_session(line_id.clone(), session_id);
+                        sess.attach_carrier(carrier);
+                        debug!("Attached TurboUDP carrier {cid} for line={line_id} session={session_id:#x}");
+                    }
+                    Ok(AcceptedQuic::Rejected { line_id, status }) => {
+                        info!("Rejected TurboUDP on line={line_id}: {:?}", status);
+                    }
+                    Err(e) => debug!("QUIC accept failed: {e}"),
+                }
+            });
+        }
+    });
+
+    // Listener 3: LocaPanel Embedded Web UI & Subscription Server
+    let panel_listen = db.admin.listen_addr.clone();
+    let panel_url = db.admin.login_url();
+    let panel_task = if !args.no_panel {
+        let router = build_panel_router(panel_state.clone());
+        let listener = TcpListener::bind(&panel_listen).await?;
+        info!("LocaPanel Web UI listening on {panel_listen} -> {panel_url}");
+        Some(tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                warn!("LocaPanel HTTP server error: {e}");
+            }
+        }))
+    } else {
+        info!("Running in --no-panel mode");
+        None
+    };
+
+    tokio::select! {
+        _ = tcp_task => {}
+        _ = udp_task => {}
+        _ = async {
+            if let Some(t) = panel_task {
+                let _ = t.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = tokio::signal::ctrl_c() => {
+            info!("Shutting down loca-server & managed Xray/Hysteria2...");
+        }
+    }
+
+    orchestrator.shutdown().await;
+    Ok(())
+}
