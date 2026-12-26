@@ -26,6 +26,9 @@ use crate::reorder::StreamReorderBuffer;
 use crate::scheduler::{CarrierPool, SchedulerConfig};
 
 const PER_STREAM_REORDER_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MB cap per stream (absorbs 1.2s ECMP jitter at 220Mbps cleanly!)
+/// Per-stream non-blocking receive buffer cap (24 MB). Absorbs iOS AVPlayer paused pre-fetched
+/// HDR short videos WITHOUT EVER blocking a carrier RX loop or starving Ping/Pong/Ack!
+const PER_STREAM_RX_MAX_BYTES: usize = 24 * 1024 * 1024;
 const TX_QUEUE_MAX_FRAMES: usize = 768; // Compact P2 user-space queue (~920 KB) prevents multi-second tail bloat!
 const MAX_TCP_INFLIGHT_TRACKED: usize = 16_384; // Tracks ~19.6 MB (~700ms at 220 Mbps) for surgical ECMP tail-hedging!
 
@@ -145,9 +148,12 @@ struct StreamState {
     /// Async mutex guarantees `reorder.push()` + `rx_tx.send()` execute atomically in exact
     /// `stream_seq` order even when 4+ parallel TCP/UDP carrier RX tasks deliver chunks simultaneously!
     reorder: tokio::sync::Mutex<StreamReorderBuffer>,
-    /// Wrapped in `Option` so closing/FIN immediately drops the sender -> instant clean EOF on `LocaStream`!
-    rx_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
-    closed: AtomicBool,
+    /// Non-blocking unbounded channel bounded by `rx_queued_bytes <= PER_STREAM_RX_MAX_BYTES` so
+    /// a paused/slow video socket NEVER deadlocks a shared carrier's RX loop!
+    rx_tx: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+    rx_queued_bytes: AtomicUsize,
+    tx_closed: AtomicBool,
+    rx_closed: AtomicBool,
     tx_stream_seq: AtomicU32,
     tx_bytes_transferred: AtomicU64,
     target_port: u16,
@@ -156,11 +162,11 @@ struct StreamState {
 
 impl StreamState {
     fn close_rx(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.rx_closed.store(true, Ordering::SeqCst);
         let _ = self.rx_tx.lock().take();
     }
 
-    fn rx_sender(&self) -> Option<mpsc::Sender<Bytes>> {
+    fn rx_sender(&self) -> Option<mpsc::UnboundedSender<Bytes>> {
         self.rx_tx.lock().clone()
     }
 }
@@ -396,7 +402,7 @@ impl LocaSession {
             max_hedge_ratio: 0.05,
         };
         let pool = Arc::new(CarrierPool::new(sched_cfg));
-        let (inc_stream_tx, inc_stream_rx) = mpsc::channel(256);
+        let (inc_stream_tx, inc_stream_rx) = mpsc::channel(1024);
         let (inc_dgram_tx, inc_dgram_rx) = mpsc::channel(512);
 
         let initial_stream_id = match role {
@@ -642,7 +648,7 @@ impl LocaSession {
             return Err(ProtoError::SessionClosed);
         }
         let stream_id = self.inner.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        let (rx_tx, rx_rx) = mpsc::channel(1024);
+        let (rx_tx, rx_rx) = mpsc::unbounded_channel();
         let host_hint = match &target {
             TargetAddr::Domain(d, _) => Some(d.clone()),
             _ => None,
@@ -650,7 +656,9 @@ impl LocaSession {
         let state = Arc::new(StreamState {
             reorder: tokio::sync::Mutex::new(StreamReorderBuffer::new(PER_STREAM_REORDER_MAX_BYTES)),
             rx_tx: Mutex::new(Some(rx_tx)),
-            closed: AtomicBool::new(false),
+            rx_queued_bytes: AtomicUsize::new(0),
+            tx_closed: AtomicBool::new(false),
+            rx_closed: AtomicBool::new(false),
             tx_stream_seq: AtomicU32::new(0),
             tx_bytes_transferred: AtomicU64::new(0),
             target_port: target.port(),
@@ -1421,7 +1429,7 @@ impl LocaSession {
                 let Ok(open) = OpenStreamPayload::decode(frame.payload) else {
                     return false;
                 };
-                let (rx_tx, rx_rx) = mpsc::channel(1024);
+                let (rx_tx, rx_rx) = mpsc::unbounded_channel();
                 let host_hint = match &open.target {
                     TargetAddr::Domain(d, _) => Some(d.clone()),
                     _ => None,
@@ -1429,7 +1437,9 @@ impl LocaSession {
                 let state = Arc::new(StreamState {
                     reorder: tokio::sync::Mutex::new(StreamReorderBuffer::new(PER_STREAM_REORDER_MAX_BYTES)),
                     rx_tx: Mutex::new(Some(rx_tx.clone())),
-                    closed: AtomicBool::new(false),
+                    rx_queued_bytes: AtomicUsize::new(0),
+                    tx_closed: AtomicBool::new(false),
+                    rx_closed: AtomicBool::new(false),
                     tx_stream_seq: AtomicU32::new(0),
                     tx_bytes_transferred: AtomicU64::new(0),
                     target_port: open.target.port(),
@@ -1437,7 +1447,10 @@ impl LocaSession {
                 });
                 self.inner.streams.insert(frame.stream_id, state.clone());
                 if !open.initial_data.is_empty() {
-                    let _ = rx_tx.try_send(open.initial_data);
+                    state
+                        .rx_queued_bytes
+                        .fetch_add(open.initial_data.len(), Ordering::Relaxed);
+                    let _ = rx_tx.send(open.initial_data);
                 }
                 // Replay any frames that arrived over a faster parallel carrier before OpenStream
                 if let Some((_, queued)) = self.inner.early_frames.remove(&frame.stream_id) {
@@ -1452,14 +1465,21 @@ impl LocaSession {
                     rx_rx,
                     read_buf: Bytes::new(),
                 };
-                let _ = self
+                // Non-blocking try_send so carrier RX NEVER deadlocks on slow accept loop!
+                if self
                     .inner
                     .incoming_streams_tx
-                    .send(IncomingStream {
+                    .try_send(IncomingStream {
                         target: open.target,
                         stream,
                     })
-                    .await;
+                    .is_err()
+                {
+                    if let Some((_, st)) = self.inner.streams.remove(&frame.stream_id) {
+                        st.close_rx();
+                    }
+                    return false;
+                }
                 true
             }
             FrameType::StreamData => {
@@ -1475,6 +1495,9 @@ impl LocaSession {
                     // Not accepted -> return false so sender does NOT receive a false ACK!
                     return false;
                 };
+                if st.rx_closed.load(Ordering::Relaxed) {
+                    return true;
+                }
                 let mut rb = st.reorder.lock().await;
                 let chunks = match rb.push(frame.stream_seq, frame.payload) {
                     Ok(chunks) => chunks,
@@ -1491,29 +1514,45 @@ impl LocaSession {
                 let finished = rb.is_finished();
                 let Some(tx) = st.rx_sender() else {
                     drop(rb);
-                    self.inner.streams.remove(&frame.stream_id);
-                    return false;
+                    if st.tx_closed.load(Ordering::Relaxed) {
+                        self.inner.streams.remove(&frame.stream_id);
+                    }
+                    return true;
                 };
                 for chunk in chunks {
-                    if tx.send(chunk).await.is_err() {
+                    let clen = chunk.len();
+                    let new_q = st.rx_queued_bytes.fetch_add(clen, Ordering::Relaxed) + clen;
+                    if new_q > PER_STREAM_RX_MAX_BYTES {
+                        // Runaway unread stream exceeded 24MB cap: isolate & reset ONLY this stream
+                        // without blocking the carrier RX loop or harming any other stream!
                         drop(rb);
                         st.close_rx();
                         self.inner.streams.remove(&frame.stream_id);
-                        return false;
+                        self.send_stream_rst(frame.stream_id, &st);
+                        return true;
+                    }
+                    if tx.send(chunk).is_err() {
+                        drop(rb);
+                        st.close_rx();
+                        self.inner.streams.remove(&frame.stream_id);
+                        return true;
                     }
                 }
                 drop(rb);
                 if finished {
                     st.close_rx();
-                    self.inner.streams.remove(&frame.stream_id);
+                    if st.tx_closed.load(Ordering::Relaxed) {
+                        self.inner.streams.remove(&frame.stream_id);
+                    }
                 }
                 true
             }
             FrameType::CloseStream => {
                 if let Some(st) = self.inner.streams.get(&frame.stream_id).map(|r| r.clone()) {
+                    let is_rst = frame.flags.has(FrameFlags::RST);
                     let finished = {
                         let mut rb = st.reorder.lock().await;
-                        if frame.flags.has(FrameFlags::RST) {
+                        if is_rst {
                             true
                         } else {
                             rb.set_fin(frame.stream_seq);
@@ -1522,7 +1561,9 @@ impl LocaSession {
                     };
                     if finished {
                         st.close_rx();
-                        self.inner.streams.remove(&frame.stream_id);
+                        if is_rst || st.tx_closed.load(Ordering::Relaxed) {
+                            self.inner.streams.remove(&frame.stream_id);
+                        }
                     }
                 }
                 true
@@ -1576,22 +1617,62 @@ impl LocaSession {
         Ok(())
     }
 
-    fn close_stream_async(&self, stream_id: u32) {
-        if let Some((_, st)) = self.inner.streams.remove(&stream_id) {
-            if !st.closed.swap(true, Ordering::SeqCst) {
-                let frame_seq = self.alloc_frame_seq();
-                let frame = Frame::new(
-                    FrameType::CloseStream,
-                    Priority::P0,
-                    self.inner.session_id,
-                    stream_id,
-                    frame_seq,
-                    st.tx_stream_seq.load(Ordering::Relaxed),
-                    Bytes::new(),
-                )
-                .with_flags(FrameFlags::new(FrameFlags::FIN));
-                self.enqueue_frame_nonblocking(frame);
-            }
+    fn send_stream_rst(&self, stream_id: u32, st: &StreamState) {
+        if !st.tx_closed.swap(true, Ordering::SeqCst) {
+            let frame_seq = self.alloc_frame_seq();
+            let frame = Frame::new(
+                FrameType::CloseStream,
+                Priority::P0,
+                self.inner.session_id,
+                stream_id,
+                frame_seq,
+                st.tx_stream_seq.load(Ordering::Relaxed),
+                Bytes::new(),
+            )
+            .with_flags(FrameFlags::new(FrameFlags::RST));
+            self.enqueue_frame_nonblocking(frame);
+        }
+    }
+
+    /// TCP half-close (write direction FIN): notifies remote peer without killing incoming response!
+    fn shutdown_stream_tx(&self, stream_id: u32, st: &StreamState) {
+        if !st.tx_closed.swap(true, Ordering::SeqCst) {
+            let frame_seq = self.alloc_frame_seq();
+            let frame = Frame::new(
+                FrameType::CloseStream,
+                Priority::P0,
+                self.inner.session_id,
+                stream_id,
+                frame_seq,
+                st.tx_stream_seq.load(Ordering::Relaxed),
+                Bytes::new(),
+            )
+            .with_flags(FrameFlags::new(FrameFlags::FIN));
+            self.enqueue_frame_nonblocking(frame);
+        }
+        if st.rx_closed.load(Ordering::Relaxed) {
+            self.inner.streams.remove(&stream_id);
+        }
+    }
+
+    /// Full stream teardown on `LocaStream::drop`: always removes from `streams` and closes `rx_tx`
+    /// so zero tasks or memory ever leak!
+    fn drop_stream(&self, stream_id: u32, st: &StreamState) {
+        st.close_rx();
+        self.inner.streams.remove(&stream_id);
+        if !st.tx_closed.swap(true, Ordering::SeqCst) {
+            let frame_seq = self.alloc_frame_seq();
+            let frame = Frame::new(
+                FrameType::CloseStream,
+                Priority::P0,
+                self.inner.session_id,
+                stream_id,
+                frame_seq,
+                st.tx_stream_seq.load(Ordering::Relaxed),
+                Bytes::new(),
+            )
+            .with_flags(FrameFlags::new(FrameFlags::FIN));
+            self.enqueue_frame_nonblocking(frame);
         }
     }
 }
@@ -1601,7 +1682,7 @@ pub struct LocaStream {
     session: LocaSession,
     stream_id: u32,
     state: Arc<StreamState>,
-    rx_rx: mpsc::Receiver<Bytes>,
+    rx_rx: mpsc::UnboundedReceiver<Bytes>,
     read_buf: Bytes,
 }
 
@@ -1621,13 +1702,17 @@ impl LocaStream {
         if !self.read_buf.is_empty() {
             return Some(std::mem::take(&mut self.read_buf));
         }
-        self.rx_rx.recv().await
+        let chunk = self.rx_rx.recv().await?;
+        self.state
+            .rx_queued_bytes
+            .fetch_sub(chunk.len(), Ordering::Relaxed);
+        Some(chunk)
     }
 }
 
 impl Drop for LocaStream {
     fn drop(&mut self) {
-        self.session.close_stream_async(self.stream_id);
+        self.session.drop_stream(self.stream_id, &self.state);
     }
 }
 
@@ -1645,6 +1730,9 @@ impl AsyncRead for LocaStream {
         }
         match self.rx_rx.poll_recv(cx) {
             Poll::Ready(Some(mut chunk)) => {
+                self.state
+                    .rx_queued_bytes
+                    .fetch_sub(chunk.len(), Ordering::Relaxed);
                 let n = chunk.len().min(buf.remaining());
                 let take = chunk.split_to(n);
                 buf.put_slice(&take);
@@ -1665,7 +1753,7 @@ impl AsyncWrite for LocaStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.session.is_closed() || self.state.closed.load(Ordering::Relaxed) {
+        if self.session.is_closed() || self.state.tx_closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "loca stream closed",
@@ -1738,7 +1826,7 @@ impl AsyncWrite for LocaStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.session.close_stream_async(self.stream_id);
+        self.session.shutdown_stream_tx(self.stream_id, &self.state);
         Poll::Ready(Ok(()))
     }
 }
@@ -1926,5 +2014,105 @@ mod tests {
         let ack2 = t.take_if_ready(true, 1).unwrap();
         assert_eq!(ack2.cumulative_acked_seq, 50_101);
         assert!(ack2.ranges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn paused_background_video_stream_never_deadlocks_new_stream_or_carriers() {
+        let (client, _, _) = LocaSession::new(
+            0x2222,
+            SessionRole::Client,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x2222,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (c_udp, s_udp) = MemCarrier::pair(1, CarrierKind::TurboUdp);
+        let (c_tcp, s_tcp) = MemCarrier::pair(2, CarrierKind::StealthTcp);
+        client.attach_carrier(c_udp);
+        client.attach_carrier(c_tcp);
+        server.attach_carrier(s_udp);
+        server.attach_carrier(s_tcp);
+
+        // Open Stream A (simulating iOS paused HDR short-video socket that stops reading!)
+        let _paused_stream_a = client
+            .open_tcp_stream(TargetAddr::Domain("v16m-webapp.tiktokcdn-us.com".into(), 443))
+            .await
+            .unwrap();
+        let mut srv_a = inc_streams.recv().await.unwrap().stream;
+
+        // Server blasts 3 MB (2.5x old 1024-frame channel limit!) into paused Stream A
+        let big = vec![0x5Au8; 3 * 1024 * 1024];
+        srv_a.write_all(&big).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Immediately open Stream B (simulating swiping to next short video!)
+        let mut stream_b = client
+            .open_tcp_stream(TargetAddr::Domain("v19-webapp-prime.tiktok.com".into(), 443))
+            .await
+            .unwrap();
+        let mut srv_b = tokio::time::timeout(Duration::from_secs(2), inc_streams.recv())
+            .await
+            .expect("Stream B open stalled behind paused Stream A!")
+            .unwrap()
+            .stream;
+
+        srv_b.write_all(b"FAST-START-VIDEO-B").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream_b.read(&mut buf))
+            .await
+            .expect("Stream B read deadlocked behind paused Stream A!")
+            .unwrap();
+        assert_eq!(&buf[..n], b"FAST-START-VIDEO-B");
+        assert_eq!(client.telemetry().failover_count, 0);
+    }
+
+    #[tokio::test]
+    async fn half_close_delivers_full_response_and_leaks_zero_streams() {
+        let (client, _, _) = LocaSession::new(
+            0x3333,
+            SessionRole::Client,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x3333,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (c_udp, s_udp) = MemCarrier::pair(1, CarrierKind::TurboUdp);
+        let (c_tcp, s_tcp) = MemCarrier::pair(2, CarrierKind::StealthTcp);
+        client.attach_carrier(c_udp);
+        client.attach_carrier(c_tcp);
+        server.attach_carrier(s_udp);
+        server.attach_carrier(s_tcp);
+
+        let srv = tokio::spawn(async move {
+            let mut inc = inc_streams.recv().await.unwrap();
+            let mut req = Vec::new();
+            inc.stream.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"GET /ping HTTP/1.1");
+            inc.stream.write_all(b"HTTP/1.1 200 OK").await.unwrap();
+            inc.stream.shutdown().await.unwrap();
+        });
+
+        let mut s = client
+            .open_tcp_stream(TargetAddr::Domain("webcast.tiktok.com".into(), 443))
+            .await
+            .unwrap();
+        s.write_all(b"GET /ping HTTP/1.1").await.unwrap();
+        s.shutdown().await.unwrap(); // TCP half-close!
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("half-close response timed out")
+            .unwrap();
+        assert_eq!(resp, b"HTTP/1.1 200 OK");
+        drop(s);
+        srv.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.telemetry().active_streams, 0);
+        assert_eq!(server.telemetry().active_streams, 0);
     }
 }

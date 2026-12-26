@@ -62,14 +62,21 @@ pub fn classify_traffic(
             || lower.contains("hls")
             || lower.contains("video")
         {
-            return Priority::P2;
+            // Fast-Start Video Lane: the first 384 KB of any newly opened video/CDN stream
+            // (MP4 moov header + first 2s I-frame keyframe) gets P1 so swiping to a new
+            // TikTok short video or live room jumps ahead of stale P2 background pre-fetches!
+            return if stream_bytes_transferred < 384 * 1024 {
+                Priority::P1
+            } else {
+                Priority::P2
+            };
         }
     }
     // Small interactive / API / WebSocket messages jump ahead of bulk streams
     if stream_bytes_transferred < 8 * 1024 && payload.len() <= 1536 {
         return Priority::P0;
     }
-    if payload.len() <= 1024 && stream_bytes_transferred < 256 * 1024 {
+    if stream_bytes_transferred < 384 * 1024 {
         return Priority::P1;
     }
     Priority::P2
@@ -191,8 +198,14 @@ mod tests {
             classify_traffic(false, 443, Some("webcast.tiktok.com"), b"{\"room\":1}", 50000),
             Priority::P0
         );
+        // First 384KB of a newly swiped TikTok video gets Fast-Start P1!
         assert_eq!(
-            classify_traffic(false, 443, Some("pull-flv-f1.tiktokcdn.com"), &[0u8; 1100], 500000),
+            classify_traffic(false, 443, Some("v16m-webapp.tiktokcdn-us.com"), &[0u8; 1100], 64_000),
+            Priority::P1
+        );
+        // Sustained bulk video past 384KB settles into P2
+        assert_eq!(
+            classify_traffic(false, 443, Some("pull-flv-f1.tiktokcdn.com"), &[0u8; 1100], 500_000),
             Priority::P2
         );
     }

@@ -1,13 +1,15 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tracing::{debug, info};
@@ -73,6 +75,59 @@ impl Default for LanTracker {
     }
 }
 
+/// Real-time byte-counting wrapper for LAN/local client streams so the UI shows live MB
+/// immediately even on long-lived HTTP/2 or live video connections!
+struct LanCountingStream<'a> {
+    inner: &'a mut TcpStream,
+    peer_ip: IpAddr,
+    tracker: &'a LanTracker,
+}
+
+impl<'a> AsyncRead for LanCountingStream<'a> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            if delta > 0 {
+                self.tracker.record_bytes(self.peer_ip, delta);
+            }
+        }
+        res
+    }
+}
+
+impl<'a> AsyncWrite for LanCountingStream<'a> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.tracker.record_bytes(self.peer_ip, *n as u64);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Unified hybrid proxy backend shared by local HTTP+SOCKS5 inbound.
 /// Supports zero-copy native `LocaProto` primary AND seamless hot-failover to a managed local
 /// `xray` (VLESS+XHTTP+REALITY) or `hysteria` (Hysteria2) SOCKS5 sidecar without breaking local ports!
@@ -122,9 +177,9 @@ impl ProxyBackend {
         self.active_label.lock().clone()
     }
 
-    async fn proxy_tcp(
+    async fn proxy_tcp<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        client_stream: &mut TcpStream,
+        client_stream: &mut S,
         target: TargetAddr,
         initial_bytes: Option<&[u8]>,
     ) -> anyhow::Result<u64> {
@@ -343,16 +398,21 @@ async fn handle_socks5(
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            let copied = match action {
+            let mut counted = LanCountingStream {
+                inner: &mut stream,
+                peer_ip: peer.ip(),
+                tracker: &tracker,
+            };
+            match action {
                 RouteAction::Direct => {
                     let mut remote = TcpStream::connect(target.to_string()).await?;
                     let _ = remote.set_nodelay(true);
-                    let (a, b) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
-                    a + b
+                    let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await?;
                 }
-                RouteAction::Proxy => backend.proxy_tcp(&mut stream, target, None).await?,
-            };
-            tracker.record_bytes(peer.ip(), copied);
+                RouteAction::Proxy => {
+                    let _ = backend.proxy_tcp(&mut counted, target, None).await?;
+                }
+            }
         }
         0x03 => {
             let Some(sess_c) = backend.primary.clone() else {
@@ -451,16 +511,21 @@ async fn handle_http(
             .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: LocaProxy/2.0\r\n\r\n")
             .await?;
 
-        let copied = match action {
+        let mut counted = LanCountingStream {
+            inner: &mut stream,
+            peer_ip: peer.ip(),
+            tracker: &tracker,
+        };
+        match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;
                 let _ = remote.set_nodelay(true);
-                let (a, b) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
-                a + b
+                let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await?;
             }
-            RouteAction::Proxy => backend.proxy_tcp(&mut stream, target, None).await?,
-        };
-        tracker.record_bytes(peer.ip(), copied);
+            RouteAction::Proxy => {
+                let _ = backend.proxy_tcp(&mut counted, target, None).await?;
+            }
+        }
     } else {
         let host_hdr = req_str
             .lines()
@@ -482,20 +547,23 @@ async fn handle_http(
         // (`GET /path HTTP/1.1`) so strict origin servers (including Shadowrocket connectivity tests)
         // always respond cleanly!
         let forward_buf = rewrite_proxy_http_request(&header_buf);
-        let copied = match action {
+        let mut counted = LanCountingStream {
+            inner: &mut stream,
+            peer_ip: peer.ip(),
+            tracker: &tracker,
+        };
+        match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;
                 remote.write_all(&forward_buf).await?;
-                let (a, b) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
-                a + b
+                let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await?;
             }
             RouteAction::Proxy => {
-                backend
-                    .proxy_tcp(&mut stream, target, Some(&forward_buf))
-                    .await?
+                let _ = backend
+                    .proxy_tcp(&mut counted, target, Some(&forward_buf))
+                    .await?;
             }
-        };
-        tracker.record_bytes(peer.ip(), copied);
+        }
     }
 
     Ok(())
