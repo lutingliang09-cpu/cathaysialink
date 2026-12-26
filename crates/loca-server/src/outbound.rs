@@ -14,10 +14,14 @@ pub async fn dial_outbound_tcp(
     upstream: &UpstreamProxyConfig,
 ) -> anyhow::Result<TcpStream> {
     let stream = if upstream.enabled && !upstream.host.is_empty() {
-        match upstream.protocol.to_ascii_lowercase().as_str() {
-            "http" | "https" => dial_via_http_connect(target, upstream).await?,
-            _ => dial_via_socks5(target, upstream).await?,
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            match upstream.protocol.to_ascii_lowercase().as_str() {
+                "http" | "https" => dial_via_http_connect(target, upstream).await,
+                _ => dial_via_socks5(target, upstream).await,
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("upstream proxy handshake timeout ({}:{})", upstream.host, upstream.port))??
     } else {
         dial_direct(target).await?
     };

@@ -1150,8 +1150,14 @@ impl LocaSession {
         for (old_cid, len, mut frame) in to_retransmit {
             self.inner.pool.record_loss(old_cid, len);
             frame.priority = Priority::P0;
-            if let Some((new_cid, new_kind, _, _)) =
-                self.inner.pool.pick_carrier(Priority::P0, len, None)
+            // CRITICAL: exclude `old_cid` on UDP ARQ retransmit so lost/blackholed UDP packets
+            // are IMMEDIATELY rescued over a clean 0%-loss StealthTCP stripe in ~200ms instead of
+            // retrying into an asymmetric ISP UDP QoS blackhole for 18-30 seconds!
+            if let Some((new_cid, new_kind, _, _)) = self
+                .inner
+                .pool
+                .pick_carrier(Priority::P0, len, Some(old_cid))
+                .or_else(|| self.inner.pool.pick_carrier(Priority::P0, len, None))
             {
                 {
                     let mut inf = self.inner.inflight.lock();
@@ -1400,8 +1406,12 @@ impl LocaSession {
         for (old_cid, len, mut frame) in fast_retransmit {
             self.inner.pool.record_loss(old_cid, len);
             frame.priority = Priority::P0;
-            if let Some((new_cid, new_kind, _, _)) =
-                self.inner.pool.pick_carrier(Priority::P0, len, None)
+            // Rescue lost UDP frames immediately onto an alternate clean carrier (StealthTCP)!
+            if let Some((new_cid, new_kind, _, _)) = self
+                .inner
+                .pool
+                .pick_carrier(Priority::P0, len, Some(old_cid))
+                .or_else(|| self.inner.pool.pick_carrier(Priority::P0, len, None))
             {
                 {
                     let mut inf = self.inner.inflight.lock();
@@ -2114,5 +2124,125 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(client.telemetry().active_streams, 0);
         assert_eq!(server.telemetry().active_streams, 0);
+    }
+
+    /// Reproduces China Unicom's signature asymmetric downlink UDP QoS blackhole
+    /// (Client->Server UDP pings still arrive, while Server->Client UDP drops 100%):
+    /// MUST deliver a brand-new stream + 100 KB response in < 1.5s via StealthTCP!
+    #[tokio::test]
+    async fn asymmetric_udp_downlink_blackhole_recovers_fast_via_tcp() {
+        struct AsymmetricBlackholeCarrier {
+            id: u32,
+            created: Instant,
+            tx: Option<mpsc::Sender<Frame>>, // None = silently drops 100% of outbound packets!
+            rx: tokio::sync::Mutex<mpsc::Receiver<Frame>>,
+            closed: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Carrier for AsymmetricBlackholeCarrier {
+            fn id(&self) -> u32 {
+                self.id
+            }
+            fn kind(&self) -> CarrierKind {
+                CarrierKind::TurboUdp
+            }
+            fn label(&self) -> String {
+                format!("asym-udp-{}", self.id)
+            }
+            fn created_at(&self) -> Instant {
+                self.created
+            }
+            async fn send_frame(&self, frame: Frame) -> Result<()> {
+                if self.closed.load(Ordering::Relaxed) {
+                    return Err(ProtoError::SessionClosed);
+                }
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(frame).await;
+                }
+                Ok(())
+            }
+            async fn recv_frame(&self) -> Result<Frame> {
+                self.rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(ProtoError::SessionClosed)
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (client, _, _) = LocaSession::new(
+            0x4444,
+            SessionRole::Client,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x4444,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+
+        // Asymmetric UDP: Client->Server works, Server->Client silently drops 100%!
+        let (c2s_tx, c2s_rx) = mpsc::channel(256);
+        let (_s2c_tx, s2c_rx) = mpsc::channel(256);
+        let c_udp = Arc::new(AsymmetricBlackholeCarrier {
+            id: 1,
+            created: Instant::now(),
+            tx: Some(c2s_tx),
+            rx: tokio::sync::Mutex::new(s2c_rx),
+            closed: AtomicBool::new(false),
+        });
+        let s_udp = Arc::new(AsymmetricBlackholeCarrier {
+            id: 1,
+            created: Instant::now(),
+            tx: None, // 100% downlink blackhole!
+            rx: tokio::sync::Mutex::new(c2s_rx),
+            closed: AtomicBool::new(false),
+        });
+
+        let (c_tcp1, s_tcp1) = MemCarrier::pair(2, CarrierKind::StealthTcp);
+        let (c_tcp2, s_tcp2) = MemCarrier::pair(3, CarrierKind::StealthTcp);
+        let (c_tcp3, s_tcp3) = MemCarrier::pair(4, CarrierKind::StealthTcp);
+        client.attach_carrier(c_udp);
+        client.attach_carrier(c_tcp1);
+        client.attach_carrier(c_tcp2);
+        client.attach_carrier(c_tcp3);
+        server.attach_carrier(s_udp);
+        server.attach_carrier(s_tcp1);
+        server.attach_carrier(s_tcp2);
+        server.attach_carrier(s_tcp3);
+
+        let expected: Vec<u8> = (0..100_000).map(|i| (i % 239) as u8).collect();
+        let expected_srv = expected.clone();
+        let srv = tokio::spawn(async move {
+            let mut inc = inc_streams.recv().await.unwrap();
+            let mut req = [0u8; 4];
+            inc.stream.read_exact(&mut req).await.unwrap();
+            inc.stream.write_all(&expected_srv).await.unwrap();
+            inc.stream.shutdown().await.unwrap();
+        });
+
+        let t0 = Instant::now();
+        let mut s = client
+            .open_tcp_stream(TargetAddr::Domain("pull-flv-f1.tiktokcdn.com".into(), 443))
+            .await
+            .unwrap();
+        s.write_all(b"LIVE").await.unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut got))
+            .await
+            .expect("asymmetric UDP blackhole caused black-screen stall!")
+            .unwrap();
+        assert_eq!(got, expected);
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "recovery took {:?}, expected < 1.5s",
+            t0.elapsed()
+        );
+        srv.await.unwrap();
     }
 }

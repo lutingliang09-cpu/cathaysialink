@@ -104,8 +104,8 @@ impl Controller for QuinnBrutalController {
 fn build_transport_config(cc_cfg: CongestionConfig) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(DelayBoundedBrutalFactory::new(cc_cfg)));
-    transport.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
     // Sized cleanly below Unicom PPPoE 1480 / LTE 1420 MTU so 1228B data + 1279B FEC frames
     // NEVER spill onto fallback reliable QUIC stream from packet #1!
     transport.initial_mtu(1400);
