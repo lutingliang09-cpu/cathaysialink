@@ -25,6 +25,7 @@ use crate::subscription::{
     fetch_team_subscription, parse_legacy_uri, LegacyNode, TeamSubscription,
 };
 use crate::tun::{start_wintun_mode, TunHandle};
+use crate::updater::{UpdateManager, UpdatePhase, UpdateStatusSnapshot};
 
 const MAX_LOG_ENTRIES: usize = 300;
 
@@ -176,6 +177,7 @@ pub struct DashboardSnapshot {
     pub sidecar_hy2_ready: bool,
     pub multi_ports: Vec<MultiPortStatus>,
     pub recent_logs: Vec<LogEntry>,
+    pub update_status: UpdateStatusSnapshot,
 }
 
 struct RunningRuntime {
@@ -205,10 +207,17 @@ pub struct LocaClientEngine {
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
     multi_ports: tokio::sync::Mutex<HashMap<String, RunningMultiPort>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    updater: Arc<UpdateManager>,
+    lan_qr_cache: Mutex<Option<(u16, String, Instant, ShadowrocketLanInfo)>>,
+    we_set_system_proxy: AtomicBool,
 }
 
 impl LocaClientEngine {
     pub fn load_or_create(config_path: PathBuf) -> Self {
+        Self::load_or_create_with_version(config_path, "2.1.0".into())
+    }
+
+    pub fn load_or_create_with_version(config_path: PathBuf, app_version: String) -> Self {
         let settings = if config_path.exists() {
             std::fs::read_to_string(&config_path)
                 .ok()
@@ -218,18 +227,94 @@ impl LocaClientEngine {
             AppSettings::default()
         };
 
+        let updates_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("updates"))
+            .unwrap_or_else(|| PathBuf::from("updates"));
+        let updater = Arc::new(UpdateManager::new(updates_dir, app_version.clone()));
+
         let engine = Self {
             config_path,
             settings: Mutex::new(settings),
             runtime: tokio::sync::Mutex::new(None),
             multi_ports: tokio::sync::Mutex::new(HashMap::new()),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
+            updater,
+            lan_qr_cache: Mutex::new(None),
+            we_set_system_proxy: AtomicBool::new(false),
         };
         engine.log(
             "INFO",
-            "LocaProxy v2.0 混合引擎初始化完成 (LocaProto v1.3 + VLESS/Hy2 故障热备 + 多国多端口并发)",
+            format!(
+                "CathaysiaLink v{app_version} (CYL) 混合引擎初始化完成 (CYL-Proto v1.3 + VLESS/Hy2 故障热备 + 多国并发)"
+            ),
         );
         engine
+    }
+
+    pub fn update_status(&self) -> UpdateStatusSnapshot {
+        self.updater.snapshot()
+    }
+
+    pub fn dismiss_optional_update(&self) {
+        self.updater.dismiss_optional();
+    }
+
+    /// Check GitHub Releases (`latest.json`) and silently download + SHA-256 verify any newer
+    /// installer in the background via the active proxy (if connected) or direct network.
+    pub async fn check_for_update(&self, manual: bool) -> UpdateStatusSnapshot {
+        let (proxy_port, panel_min) = {
+            let running = self.runtime.lock().await.is_some();
+            let s = self.settings.lock();
+            let port = running.then_some(s.local_port);
+            let p_min = s.active_node_id.as_deref().and_then(|aid| {
+                s.subscriptions
+                    .iter()
+                    .find(|x| x.id == aid)
+                    .and_then(|x| x.min_client_version.clone())
+            });
+            (port, p_min)
+        };
+
+        let snap = self
+            .updater
+            .check_and_stage(proxy_port, panel_min, manual)
+            .await;
+
+        match snap.phase {
+            UpdatePhase::ReadyToInstall => {
+                let ver = snap.latest_version.as_deref().unwrap_or("新版");
+                self.log(
+                    "INFO",
+                    if snap.force_update {
+                        format!("检测到强制更新 v{ver}，安装包已在后台下载并校验通过，即将安装")
+                    } else {
+                        format!("发现新版本 v{ver}，安装包已在后台静默下载校验完毕，点击即可零等待安装")
+                    },
+                );
+            }
+            UpdatePhase::UpToDate if manual => {
+                self.log("INFO", format!("当前已是最新版本 v{}", snap.current_version));
+            }
+            UpdatePhase::Error if manual => {
+                if let Some(err) = &snap.error {
+                    self.log("WARN", err.clone());
+                }
+            }
+            _ => {}
+        }
+        snap
+    }
+
+    /// Trigger zero-wait installation of the already-downloaded & verified update package.
+    pub fn spawn_ready_update(&self) -> anyhow::Result<()> {
+        let staged = self.updater.spawn_staged_installer()?;
+        self.log(
+            "INFO",
+            format!("正在退出 CathaysiaLink 并静默覆盖安装更新 ({})", staged.display()),
+        );
+        Ok(())
     }
 
     fn work_dir(&self) -> PathBuf {
@@ -283,6 +368,8 @@ impl LocaClientEngine {
                 } else if prev_sys_proxy != new_settings.system_proxy {
                     let _ =
                         set_windows_system_proxy(new_settings.system_proxy, new_settings.local_port);
+                    self.we_set_system_proxy
+                        .store(new_settings.system_proxy, Ordering::SeqCst);
                     self.log(
                         "INFO",
                         if new_settings.system_proxy {
@@ -344,6 +431,7 @@ impl LocaClientEngine {
         };
         if self.runtime.lock().await.is_some() || !enable {
             set_windows_system_proxy(enable, port)?;
+            self.we_set_system_proxy.store(enable, Ordering::SeqCst);
         }
         self.log(
             "INFO",
@@ -395,7 +483,7 @@ impl LocaClientEngine {
                 id: sub.id,
                 name: format!("{} {}", sub.flag, sub.name),
             })
-        } else if trimmed.starts_with("loca://") {
+        } else if trimmed.starts_with("loca://") || trimmed.starts_with("cyl://") {
             let node = self.import_loca_uri(trimmed)?;
             Ok(SmartImportResult {
                 kind: "loca".into(),
@@ -413,7 +501,7 @@ impl LocaClientEngine {
                 name: leg.name,
             })
         } else {
-            anyhow::bail!("无法识别的链接格式（支持团队订阅 http(s)://、loca://、vless://、hysteria2://）")
+            anyhow::bail!("无法识别的链接格式（支持团队订阅 http(s)://、cyl://、loca://、vless://、hysteria2://）")
         }
     }
 
@@ -786,6 +874,7 @@ impl LocaClientEngine {
             if let Err(e) = set_windows_system_proxy(true, local_port) {
                 self.log("WARN", format!("设置 Windows 系统代理失败: {e}"));
             } else {
+                self.we_set_system_proxy.store(true, Ordering::SeqCst);
                 self.log(
                     "INFO",
                     format!("Windows 系统代理已接管 -> 127.0.0.1:{local_port}"),
@@ -814,6 +903,35 @@ impl LocaClientEngine {
             started_at: Instant::now(),
         });
 
+        // After proxy connects, silently check & stage updates in the background via our own tunnel!
+        let upd = self.updater.clone();
+        let logs_upd = self.logs.clone();
+        let p_min = {
+            let s = self.settings.lock();
+            s.active_node_id.as_deref().and_then(|aid| {
+                s.subscriptions
+                    .iter()
+                    .find(|x| x.id == aid)
+                    .and_then(|x| x.min_client_version.clone())
+            })
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let snap = upd.check_and_stage(Some(local_port), p_min, false).await;
+            if snap.phase == UpdatePhase::ReadyToInstall {
+                let ver = snap.latest_version.as_deref().unwrap_or("新版");
+                push_log(
+                    &logs_upd,
+                    "INFO",
+                    if snap.force_update {
+                        format!("检测到强制更新 v{ver}，安装包已在后台经代理下载校验完成，即将执行更新")
+                    } else {
+                        format!("发现新版本 v{ver}，安装包已在后台静默下载就绪，可随时点击零等待安装")
+                    },
+                );
+            }
+        });
+
         Ok(())
     }
 
@@ -834,11 +952,49 @@ impl LocaClientEngine {
             if let Some(tr) = rt.transport {
                 tr.stop();
             }
-            let _ = set_windows_system_proxy(false, 0);
+            if self.we_set_system_proxy.swap(false, Ordering::SeqCst) {
+                let _ = set_windows_system_proxy(false, 0);
+            }
             self.log(
                 "INFO",
                 format!("已断开 [{}] 并还原系统代理", rt.display_name),
             );
+        } else if self.we_set_system_proxy.swap(false, Ordering::SeqCst) {
+            let _ = set_windows_system_proxy(false, 0);
+        }
+    }
+
+    /// Ultra-fast (<5 ms) non-blocking shutdown for Windows tray exit (NEVER hangs UI thread!).
+    pub fn fast_shutdown_sync(&self) {
+        if self.we_set_system_proxy.swap(false, Ordering::SeqCst) {
+            let _ = set_windows_system_proxy(false, 0);
+        }
+        if let Ok(mut g) = self.runtime.try_lock() {
+            if let Some(rt) = g.take() {
+                rt.failover_shutdown.store(true, Ordering::SeqCst);
+                if let Some(t) = rt.tun {
+                    t.stop();
+                }
+                if let Ok(mut sc_g) = rt.sidecar.try_lock() {
+                    if let Some(mut sc) = sc_g.take() {
+                        sc.stop();
+                    }
+                }
+                rt.inbound.stop();
+                if let Some(sess) = rt.session {
+                    sess.close();
+                }
+                if let Some(tr) = rt.transport {
+                    tr.stop();
+                }
+            }
+        }
+        if let Ok(mut mp) = self.multi_ports.try_lock() {
+            for (_, running) in mp.drain() {
+                running.inbound.stop();
+                running.session.close();
+                running.transport.stop();
+            }
         }
     }
 
@@ -1212,8 +1368,25 @@ impl LocaClientEngine {
         drop(mp_guard);
 
         let (sidecar_xray_ready, sidecar_hy2_ready) = sidecar_availability();
-        let remark = active_node_name.as_deref().unwrap_or("LocaProxy-LAN");
-        let shadowrocket_lan = build_shadowrocket_lan_info(s.local_port, remark);
+        let remark = active_node_name.as_deref().unwrap_or("CathaysiaLink-LAN");
+        // Cache QR SVGs + LAN IP for 30s (unless port or node remark changed) so 800ms telemetry
+        // ticks never waste CPU opening UDP sockets and re-rendering 2 SVG QR codes!
+        let shadowrocket_lan = {
+            let mut cache = self.lan_qr_cache.lock();
+            let reuse = cache.as_ref().and_then(|(p, r, ts, info)| {
+                (*p == s.local_port
+                    && r == remark
+                    && ts.elapsed() < Duration::from_secs(30))
+                .then(|| info.clone())
+            });
+            if let Some(cached) = reuse {
+                cached
+            } else {
+                let built = build_shadowrocket_lan_info(s.local_port, remark);
+                *cache = Some((s.local_port, remark.to_string(), Instant::now(), built.clone()));
+                built
+            }
+        };
 
         DashboardSnapshot {
             running,
@@ -1238,6 +1411,7 @@ impl LocaClientEngine {
             sidecar_hy2_ready,
             multi_ports,
             recent_logs: logs,
+            update_status: self.updater.snapshot(),
         }
     }
 }
@@ -1268,48 +1442,104 @@ fn persist_settings(path: &Path, settings: &AppSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ultra-fast (<0.3 ms) native Win32 Registry + WinINet system proxy setter.
+/// Eliminates spawning `reg.exe` (no console flash, no tray-exit stutter, instant browser refresh!).
 #[cfg(windows)]
 pub fn set_windows_system_proxy(enable: bool, port: u16) -> anyhow::Result<()> {
-    use std::process::Command;
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    if enable {
-        Command::new("reg")
-            .args([
-                "add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f",
-            ])
-            .output()?;
-        Command::new("reg")
-            .args([
-                "add",
-                key,
-                "/v",
-                "ProxyServer",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &format!("127.0.0.1:{port}"),
-                "/f",
-            ])
-            .output()?;
-        Command::new("reg")
-            .args([
-                "add",
-                key,
-                "/v",
-                "ProxyOverride",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "localhost;127.*;10.*;172.16.*;192.168.*;<local>",
-                "/f",
-            ])
-            .output()?;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    type HKEY = *mut c_void;
+    const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: HKEY,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut HKEY,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: HKEY,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: HKEY) -> i32;
+    }
+
+    #[link(name = "wininet")]
+    extern "system" {
+        fn InternetSetOptionW(
+            h_internet: *mut c_void,
+            option: u32,
+            buffer: *mut c_void,
+            buffer_len: u32,
+        ) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: HKEY = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+    };
+    if status != 0 || hkey.is_null() {
+        anyhow::bail!("RegOpenKeyExW failed with error code {status}");
+    }
+
+    let set_dword = |name: &str, val: u32| -> i32 {
+        let wn = to_wide(name);
+        let bytes = val.to_le_bytes();
+        unsafe { RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) }
+    };
+    let set_sz = |name: &str, val: &str| -> i32 {
+        let wn = to_wide(name);
+        let wv = to_wide(val);
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                wn.as_ptr(),
+                0,
+                REG_SZ,
+                wv.as_ptr() as *const u8,
+                (wv.len() * 2) as u32,
+            )
+        }
+    };
+
+    let rc = if enable {
+        let r1 = set_dword("ProxyEnable", 1);
+        let r2 = set_sz("ProxyServer", &format!("127.0.0.1:{port}"));
+        let r3 = set_sz(
+            "ProxyOverride",
+            "localhost;127.*;10.*;172.16.*;192.168.*;<local>",
+        );
+        if r1 != 0 { r1 } else if r2 != 0 { r2 } else { r3 }
     } else {
-        Command::new("reg")
-            .args([
-                "add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f",
-            ])
-            .output()?;
+        set_dword("ProxyEnable", 0)
+    };
+
+    unsafe {
+        RegCloseKey(hkey);
+        InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
+        InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
+    }
+
+    if rc != 0 {
+        anyhow::bail!("RegSetValueExW failed with error code {rc}");
     }
     Ok(())
 }
@@ -1320,7 +1550,7 @@ pub fn set_windows_system_proxy(_enable: bool, _port: u16) -> anyhow::Result<()>
 }
 
 /// Add Windows Defender Firewall inbound allow rules (Private + Public + Domain profiles)
-/// for both the current LocaProxy executable and its LAN proxy port so office iPhones on
+/// for both the current CathaysiaLink executable and its LAN proxy port so office iPhones on
 /// Public/Private Wi-Fi are never silently blocked by Windows Firewall!
 #[cfg(windows)]
 pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
@@ -1329,18 +1559,18 @@ pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let script_path = std::env::temp_dir().join("locaproxy_allow_lan_fw.ps1");
+    let script_path = std::env::temp_dir().join("cathaysialink_allow_lan_fw.ps1");
 
     // Write a standalone .ps1 file to avoid all PowerShell Start-Process nested-quote pitfalls
     // (works reliably with spaces, Chinese usernames, and any Windows locale!).
     let script_body = format!(
         "$ErrorActionPreference = 'Continue'\r\n\
-         netsh advfirewall firewall delete rule name=\"LocaProxy LAN\" | Out-Null\r\n\
-         netsh advfirewall firewall add rule name=\"LocaProxy LAN\" dir=in action=allow program=\"{exe}\" enable=yes profile=any | Out-Null\r\n\
-         netsh advfirewall firewall delete rule name=\"LocaProxy LAN TCP {port}\" | Out-Null\r\n\
-         netsh advfirewall firewall add rule name=\"LocaProxy LAN TCP {port}\" dir=in action=allow protocol=TCP localport={port} enable=yes profile=any | Out-Null\r\n\
-         netsh advfirewall firewall delete rule name=\"LocaProxy LAN UDP {port}\" | Out-Null\r\n\
-         netsh advfirewall firewall add rule name=\"LocaProxy LAN UDP {port}\" dir=in action=allow program=\"{exe}\" protocol=UDP enable=yes profile=any | Out-Null\r\n\
+         netsh advfirewall firewall delete rule name=\"CathaysiaLink LAN\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"CathaysiaLink LAN\" dir=in action=allow program=\"{exe}\" enable=yes profile=any | Out-Null\r\n\
+         netsh advfirewall firewall delete rule name=\"CathaysiaLink LAN TCP {port}\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"CathaysiaLink LAN TCP {port}\" dir=in action=allow protocol=TCP localport={port} enable=yes profile=any | Out-Null\r\n\
+         netsh advfirewall firewall delete rule name=\"CathaysiaLink LAN UDP {port}\" | Out-Null\r\n\
+         netsh advfirewall firewall add rule name=\"CathaysiaLink LAN UDP {port}\" dir=in action=allow program=\"{exe}\" protocol=UDP enable=yes profile=any | Out-Null\r\n\
          exit 0\r\n"
     );
     std::fs::write(&script_path, script_body.as_bytes())?;

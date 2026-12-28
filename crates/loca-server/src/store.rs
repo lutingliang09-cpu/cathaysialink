@@ -146,12 +146,17 @@ pub struct GlobalServerSettings {
     pub hy2_stats_secret: String,
     pub hy2_obfs_password: Option<String>,
     pub hy2_cert_pin_sha256: Option<String>,
+
+    /// Optional minimum CathaysiaLink desktop client version enforced by this VPS (e.g. "2.1.0").
+    /// Leave empty/None to follow GitHub Releases `latest.json` automatically.
+    #[serde(default)]
+    pub min_client_version: Option<String>,
 }
 
 impl Default for GlobalServerSettings {
     fn default() -> Self {
         Self {
-            node_name: "LocaVPS-Transit".into(),
+            node_name: "CathaysiaVPS-Transit".into(),
             loca_tcp_port: 443,
             loca_udp_port: 443,
             loca_udp_hop_range: Some((30000, 39999)),
@@ -183,6 +188,7 @@ impl Default for GlobalServerSettings {
             hy2_stats_secret: random_urlsafe(20),
             hy2_obfs_password: None,
             hy2_cert_pin_sha256: None,
+            min_client_version: None,
         }
     }
 }
@@ -307,6 +313,8 @@ pub struct DesktopSubscriptionPayload {
     pub loca_uri: String,
     pub vless_uri: Option<String>,
     pub hy2_uri: Option<String>,
+    #[serde(default)]
+    pub min_client_version: Option<String>,
     pub updated_at: u64,
 }
 
@@ -492,7 +500,7 @@ impl PanelDb {
 
     pub fn build_desktop_sub_url(&self, line: &CountryLine) -> String {
         format!(
-            "{}/sub/{}?client=locaproxy",
+            "{}/sub/{}?client=cathaysialink",
             self.admin.effective_sub_origin(),
             line.sub_token
         )
@@ -533,6 +541,7 @@ impl PanelDb {
             loca_uri: self.build_loca_uri(line)?,
             vless_uri: self.build_vless_uri(line),
             hy2_uri: self.build_hy2_uri(line),
+            min_client_version: self.server.min_client_version.clone(),
             updated_at: now,
         })
     }

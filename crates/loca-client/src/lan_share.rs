@@ -68,8 +68,8 @@ pub fn build_shadowrocket_lan_info(port: u16, remark: &str) -> ShadowrocketLanIn
     let lan_ip = detect_lan_ipv4();
     let encoded_host = STANDARD.encode(format!(":@{lan_ip}:{port}"));
     let safe_remark = percent_encode_remark(remark.trim());
-    let socks5_uri = format!("socks://{encoded_host}?remarks={safe_remark}#LocaProxy-LAN");
-    let http_uri = format!("http://{encoded_host}?remarks={safe_remark}-HTTP#LocaProxy-HTTP");
+    let socks5_uri = format!("socks://{encoded_host}?remarks={safe_remark}#CathaysiaLink-LAN");
+    let http_uri = format!("http://{encoded_host}?remarks={safe_remark}-HTTP#CathaysiaLink-HTTP");
 
     let qr_svg = render_qr_svg(&socks5_uri);
     let http_qr_svg = render_qr_svg(&http_uri);

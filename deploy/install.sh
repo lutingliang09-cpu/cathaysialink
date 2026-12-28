@@ -2,14 +2,14 @@
 set -euo pipefail
 
 # ==============================================================================
-# LocaProxy v2.0 (LocaPanel + LocaProto v1.3 + Xray + Hysteria2)
+# CathaysiaLink v2.1 (CathaysiaPanel + CYL-Proto v1.3 + Xray + Hysteria2)
 # One-Click Transit VPS Installer (like 3x-ui, built for MCN multi-country teams)
 #
 # Usage (from GitHub):
-#   bash <(curl -Ls https://raw.githubusercontent.com/lutingliang09-cpu/locaproxy/main/deploy/install.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/lutingliang09-cpu/cathaysialink/main/deploy/install.sh)
 #
 # Optional flags:
-#   --repo owner/repo     Override GitHub repository (default: lutingliang09-cpu/locaproxy)
+#   --repo owner/repo     Override GitHub repository (default: lutingliang09-cpu/cathaysialink)
 #   --binary /path/bin    Install from pre-uploaded local loca-server binary
 #   --url https://...     Install loca-server from direct URL
 #   --panel-port 20530    Override LocaPanel Web UI port
@@ -17,7 +17,7 @@ set -euo pipefail
 #   --uninstall-3xui      Cleanly stop & remove existing 3x-ui before installing
 # ==============================================================================
 
-REPO="${LOCA_REPO:-lutingliang09-cpu/locaproxy}"
+REPO="${LOCA_REPO:-lutingliang09-cpu/cathaysialink}"
 INSTALL_BIN="/usr/local/bin/loca-server"
 CTL_BIN="/usr/local/bin/loca-ctl"
 DATA_DIR="/etc/locaproxy"
@@ -36,7 +36,7 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-log_info() { echo -e "${GREEN}[LocaPanel]${NC} $*"; }
+log_info() { echo -e "${GREEN}[CathaysiaPanel]${NC} $*"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_err()  { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
@@ -235,5 +235,5 @@ sleep 1.5
 echo ""
 echo -e "${CYAN}${INIT_OUT}${NC}"
 echo -e "  终端快捷菜单 : ${YELLOW}loca-ctl${NC}"
-echo -e "  三协议端口   : LocaProto TCP/UDP :443 (跳 30000-39999) | VLESS TCP :8443 | Hy2 UDP :8443 (跳 40000-49999)"
+echo -e "  三协议端口   : CYL-Proto TCP/UDP :443 (跳 30000-39999) | VLESS TCP :8443 | Hy2 UDP :8443 (跳 40000-49999)"
 echo ""

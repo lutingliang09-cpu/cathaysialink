@@ -4,6 +4,7 @@ import {
   ClipboardPaste,
   Copy,
   Cpu,
+  Download,
   Gauge,
   Globe,
   Minimize2,
@@ -17,6 +18,7 @@ import {
   Server,
   Shield,
   Smartphone,
+  Sparkles,
   Sun,
   Terminal,
   Trash2,
@@ -28,6 +30,7 @@ import { listen } from "@tauri-apps/api/event";
 import { SpeedChart } from "./components/SpeedChart";
 import { QrModal } from "./components/QrModal";
 import { NodeModal } from "./components/NodeModal";
+import { ForcedUpdateModal } from "./components/UpdateModal";
 import type {
   AppSettings,
   DashboardSnapshot,
@@ -39,6 +42,7 @@ import type {
   RoutingPreset,
   SmartImportResult,
   TelemetryPoint,
+  UpdateStatusSnapshot,
 } from "./types";
 
 type TabId = "dashboard" | "nodes" | "multiport" | "routing" | "diagnostics";
@@ -88,6 +92,8 @@ export const App: React.FC = () => {
   const [newMpTarget, setNewMpTarget] = useState("");
   const [newMpPort, setNewMpPort] = useState(20001);
   const [newMpLan, setNewMpLan] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -354,7 +360,50 @@ export const App: React.FC = () => {
     await invoke("hide_to_tray");
   };
 
+  const handleCheckUpdate = async () => {
+    if (!isTauri() || checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const st = await invoke<UpdateStatusSnapshot>("check_for_update", { manual: true });
+      await refreshAll();
+      if (st.phase === "ready_to_install") {
+        notify(`新版本 v${st.latest_version} 已在后台下载校验完毕，点击即可立即安装！`);
+      } else if (st.phase === "up_to_date") {
+        notify(`当前已是最新版本 v${st.current_version}`);
+      } else if (st.phase === "error") {
+        notify(st.error ?? "检测更新失败（请先连接代理后再试）");
+      }
+    } catch (e) {
+      notify(`检查更新失败: ${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallReadyUpdate = async () => {
+    if (!isTauri() || installingUpdate) return;
+    setInstallingUpdate(true);
+    try {
+      await invoke("install_ready_update");
+    } catch (e) {
+      setInstallingUpdate(false);
+      notify(`启动安装程序失败: ${String(e)}`);
+    }
+  };
+
+  const handleDismissOptionalUpdate = async () => {
+    if (!isTauri()) return;
+    await invoke("dismiss_optional_update");
+    await refreshAll();
+  };
+
   const tele = dash?.telemetry;
+  const upd = dash?.update_status;
+  const showOptionalBanner =
+    upd?.phase === "ready_to_install" &&
+    !upd.force_update &&
+    upd.dismissed_version !== upd.latest_version;
+  const showForcedModal = upd?.phase === "ready_to_install" && upd.force_update;
 
   return (
     <div className="app-shell">
@@ -365,8 +414,8 @@ export const App: React.FC = () => {
             <Zap size={18} strokeWidth={2.5} />
           </div>
           <div>
-            <div className="brand-title">LocaProxy</div>
-            <div className="brand-sub">v2.0 MCN 混合引擎</div>
+            <div className="brand-title">CathaysiaLink</div>
+            <div className="brand-sub">CYL v{upd?.current_version ?? "2.1.0"} · 跨境专线</div>
           </div>
         </div>
 
@@ -427,6 +476,32 @@ export const App: React.FC = () => {
           </div>
 
           <button
+            className={`btn ${upd?.phase === "ready_to_install" ? "btn-cyan" : ""}`}
+            style={{ width: "100%", justifyContent: "space-between", padding: "7px 10px" }}
+            disabled={checkingUpdate || installingUpdate}
+            onClick={() =>
+              upd?.phase === "ready_to_install"
+                ? void handleInstallReadyUpdate()
+                : void handleCheckUpdate()
+            }
+          >
+            <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+              {upd?.phase === "ready_to_install" ? (
+                <Download size={14} />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              {upd?.phase === "ready_to_install"
+                ? `立即安装 v${upd.latest_version}`
+                : upd?.phase === "downloading"
+                  ? `后台下载中 ${upd.total_bytes > 0 ? `${Math.round((upd.downloaded_bytes / upd.total_bytes) * 100)}%` : "..."}`
+                  : checkingUpdate
+                    ? "正在检查更新..."
+                    : `检查更新 (v${upd?.current_version ?? "2.1.0"})`}
+            </span>
+          </button>
+
+          <button
             className="btn"
             style={{ width: "100%", justifyContent: "space-between", padding: "7px 10px" }}
             onClick={handleMinimizeToTray}
@@ -456,6 +531,54 @@ export const App: React.FC = () => {
 
       {/* Main Page View */}
       <main className="main-content">
+        {/* Zero-Wait Optional Update Ready Banner (only shown AFTER silent download & SHA-256 pass!) */}
+        {showOptionalBanner && upd && (
+          <div
+            className="card"
+            style={{
+              borderColor: "rgba(16, 185, 129, 0.55)",
+              background: "rgba(16, 185, 129, 0.1)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              padding: "11px 16px",
+              marginBottom: 14,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <Download size={18} color="#34d399" />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                  CathaysiaLink 新版本 <span className="mono">v{upd.latest_version}</span> 已在后台下载就绪（SHA-256 校验通过）
+                </div>
+                {upd.release_notes && (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                    {upd.release_notes.split("\n")[0]}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+              <button
+                className="btn"
+                style={{ padding: "6px 10px", fontSize: 12 }}
+                onClick={handleDismissOptionalUpdate}
+              >
+                稍后
+              </button>
+              <button
+                className="btn btn-primary"
+                style={{ padding: "6px 12px", fontSize: 12 }}
+                disabled={installingUpdate}
+                onClick={() => void handleInstallReadyUpdate()}
+              >
+                <Download size={13} /> {installingUpdate ? "正在安装..." : "立即更新"}
+              </button>
+            </div>
+          </div>
+        )}
+
         {tab === "dashboard" && (
           <>
             <div className="page-header">
@@ -564,7 +687,7 @@ export const App: React.FC = () => {
                     </span>
                   ) : (
                     <span>
-                      请前往「国家线路与节点」粘贴 LocaPanel 团队订阅链接或 loca:// / vless:// / hysteria2:// 链接
+                      请前往「国家线路与节点」粘贴 CathaysiaPanel 团队订阅链接或 cyl:// / loca:// / vless:// / hysteria2:// 链接
                     </span>
                   )}
                 </div>
@@ -818,7 +941,7 @@ export const App: React.FC = () => {
               <div>
                 <div className="page-title">国家线路订阅与全协议节点管理</div>
                 <div className="page-desc">
-                  支持一键导入 LocaPanel 国家团队订阅（隐藏敏感信息防泄露）、loca:// 以及现有 3x-ui 的 vless:// 与 hysteria2:// 节点
+                  支持一键导入 CathaysiaPanel 国家团队订阅（隐藏敏感信息防泄露）、cyl:// / loca:// 以及现有 3x-ui 的 vless:// 与 hysteria2:// 节点
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
@@ -837,7 +960,7 @@ export const App: React.FC = () => {
             <div className="card" style={{ display: "flex", gap: 10 }}>
               <input
                 className="input mono"
-                placeholder="粘贴 LocaPanel 国家订阅 URL (http://.../sub/...) 或 loca:// / vless:// / hysteria2:// 链接"
+                placeholder="粘贴 CathaysiaPanel 国家订阅 URL (http://.../sub/...) 或 cyl:// / loca:// / vless:// / hysteria2:// 链接"
                 value={uriInput}
                 onChange={(e) => setUriInput(e.target.value)}
               />
@@ -850,7 +973,7 @@ export const App: React.FC = () => {
             {(settings?.subscriptions?.length ?? 0) > 0 && (
               <>
                 <div style={{ fontWeight: 700, fontSize: 14, color: "var(--accent-cyan)" }}>
-                  🌍 MCN 国家专线订阅（自动含 LocaProto 主通道 + VLESS/Hy2 热备 · 隐藏原始 IP 与住宅密码）
+                  🌍 MCN 国家专线订阅（自动含 CYL-Proto 主通道 + VLESS/Hy2 热备 · 隐藏原始 IP 与住宅密码）
                 </div>
                 <div className="nodes-grid">
                   {settings!.subscriptions.map((sub) => {
@@ -890,7 +1013,7 @@ export const App: React.FC = () => {
                           {" · "}流量: {formatBytes(used)}
                           {sub.quota_bytes > 0 ? ` / ${formatBytes(sub.quota_bytes)}` : " (不限)"}
                           <br />
-                          故障热备: LocaProto v1.3
+                          故障热备: CYL-Proto v1.3
                           {sub.vless_uri ? " + VLESS-XHTTP" : ""}
                           {sub.hy2_uri ? " + Hysteria2" : ""}
                         </div>
@@ -975,7 +1098,7 @@ export const App: React.FC = () => {
             )}
 
             <div style={{ fontWeight: 700, fontSize: 14, marginTop: 8 }}>
-              ⚡ 直连自建 LocaProto 节点 (`loca://`)
+              ⚡ 直连自建 CYL-Proto 节点 (`cyl://` / `loca://`)
             </div>
             <div className="nodes-grid">
               {settings?.nodes.map((node) => {
@@ -1072,7 +1195,7 @@ export const App: React.FC = () => {
                   (settings.subscriptions?.length ?? 0) === 0 &&
                   (settings.legacy_nodes?.length ?? 0) === 0)) && (
                 <div className="card" style={{ gridColumn: "1 / -1", textAlign: "center", padding: 36, color: "var(--text-muted)" }}>
-                  暂无国家线路或节点。请直接粘贴管理员从 LocaPanel 导出的国家订阅链接，或粘贴 loca:// / vless:// / hysteria2:// 链接。
+                  暂无国家线路或节点。请直接粘贴管理员从 CathaysiaPanel 导出的国家订阅链接，或粘贴 cyl:// / loca:// / vless:// / hysteria2:// 链接。
                 </div>
               )}
             </div>
@@ -1351,7 +1474,83 @@ export const App: React.FC = () => {
             </div>
 
             <div className="card">
-              <div className="section-title" style={{ marginBottom: 12 }}>窗口与托盘行为（类 V2rayN 后台常驻）</div>
+              <div className="section-head">
+                <div className="section-title">
+                  <Sparkles size={15} color="#34d399" /> 版本控制与自动更新（类 v2rayN · 后台静默下载）
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {upd?.phase === "ready_to_install" && (
+                    <button
+                      className="btn btn-primary"
+                      disabled={installingUpdate}
+                      onClick={() => void handleInstallReadyUpdate()}
+                    >
+                      <Download size={14} /> 立即安装 v{upd.latest_version}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-cyan"
+                    disabled={checkingUpdate || upd?.phase === "downloading"}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <RefreshCw size={14} />
+                    {checkingUpdate
+                      ? "检测中..."
+                      : upd?.phase === "downloading"
+                        ? "后台静默下载中..."
+                        : "立即检查更新"}
+                  </button>
+                </div>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12, fontSize: 12.5, color: "var(--text-muted)" }}>
+                <span>当前版本：<b className="mono" style={{ color: "var(--text-primary)" }}>v{upd?.current_version ?? "2.1.0"}</b></span>
+                <span>运行形态：<b>{upd?.install_kind === "nsis_installed" ? "Windows 安装版（静默覆盖升级）" : "绿色便携版（热替换升级）"}</b></span>
+                <span>更新源：<b className="mono">GitHub Releases (lutingliang09-cpu/cathaysialink)</b></span>
+                {upd?.latest_version && (
+                  <span>远端最新：<b className="mono" style={{ color: "#34d399" }}>v{upd.latest_version}</b></span>
+                )}
+              </div>
+              {upd?.phase === "downloading" && (
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ fontSize: 12, color: "var(--accent-cyan)", marginBottom: 4 }}>
+                    正在经由代理后台静默下载 v{upd.latest_version} ({formatBytes(upd.downloaded_bytes)}
+                    {upd.total_bytes > 0 ? ` / ${formatBytes(upd.total_bytes)}` : ""})...
+                  </div>
+                  <div style={{ height: 6, borderRadius: 99, background: "rgba(148,163,184,0.18)", overflow: "hidden" }}>
+                    <div
+                      style={{
+                        width: `${upd.total_bytes > 0 ? Math.min(100, (upd.downloaded_bytes / upd.total_bytes) * 100) : 35}%`,
+                        height: "100%",
+                        background: "linear-gradient(90deg, #06b6d4, #10b981)",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              {upd?.error && (
+                <div style={{ marginTop: 8, fontSize: 12, color: "#f87171" }}>{upd.error}</div>
+              )}
+              {upd?.release_notes && (
+                <div
+                  style={{
+                    marginTop: 10,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--bg-elevated)",
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                    whiteSpace: "pre-wrap",
+                    maxHeight: 110,
+                    overflowY: "auto",
+                  }}
+                >
+                  {upd.release_notes}
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <div className="section-title" style={{ marginBottom: 12 }}>窗口与托盘行为（类 V2rayN 后台常驻 · 托盘瞬退）</div>
               <div className="toggle-bar" style={{ marginBottom: 14 }}>
                 <button
                   className={`toggle-chip ${settings.close_to_tray ? "on" : ""}`}
@@ -1456,6 +1655,14 @@ export const App: React.FC = () => {
             setEditingNode(undefined);
             notify(`已保存节点: ${node.name}`);
           }}
+        />
+      )}
+
+      {showForcedModal && upd && (
+        <ForcedUpdateModal
+          status={upd}
+          installing={installingUpdate}
+          onInstallNow={handleInstallReadyUpdate}
         />
       )}
 

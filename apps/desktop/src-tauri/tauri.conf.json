@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LocaProxy",
-  "version": "2.0.4",
-  "identifier": "com.locaproxy.desktop",
+  "productName": "CathaysiaLink",
+  "version": "2.1.0",
+  "identifier": "com.cathaysialink.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "LocaProxy v2.0 — 晚高峰双引擎与多国家专线代理",
+        "title": "CathaysiaLink v2.1 — CYL 晚高峰跨境极速专线",
         "width": 1180,
         "height": 760,
         "minWidth": 960,

@@ -145,7 +145,7 @@ impl ProxyBackend {
             primary: Some(session),
             fallback_socks_port: Arc::new(AtomicU16::new(0)),
             use_fallback: Arc::new(AtomicBool::new(false)),
-            active_label: Arc::new(Mutex::new("LocaProto v1.3 (主通道)".into())),
+            active_label: Arc::new(Mutex::new("CYL-Proto v1.3 (主通道)".into())),
         }
     }
 
@@ -166,7 +166,7 @@ impl ProxyBackend {
 
     pub fn restore_primary(&self) {
         self.use_fallback.store(false, Ordering::SeqCst);
-        *self.active_label.lock() = "LocaProto v1.3 (主通道)".into();
+        *self.active_label.lock() = "CYL-Proto v1.3 (主通道)".into();
     }
 
     pub fn is_fallback_active(&self) -> bool {
@@ -508,7 +508,7 @@ async fn handle_http(
         let target = parse_host_port(uri, 443)?;
         let action = router.decide_for_client(&target, is_lan);
         stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: LocaProxy/2.0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CathaysiaLink/2.1\r\n\r\n")
             .await?;
 
         let mut counted = LanCountingStream {

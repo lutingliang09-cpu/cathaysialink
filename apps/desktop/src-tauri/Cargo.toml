@@ -1,11 +1,11 @@
 [package]
-name = "locaproxy-desktop"
-version = "2.0.4"
+name = "cathaysialink"
+version = "2.1.0"
 edition = "2021"
-description = "LocaProxy v2.0 Desktop Cockpit powered by LocaProto v1.3"
+description = "CathaysiaLink (CYL) — Cross-border MCN multi-country high-throughput proxy desktop client"
 
 [lib]
-name = "locaproxy_desktop_lib"
+name = "cathaysialink_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

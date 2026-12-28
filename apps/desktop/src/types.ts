@@ -222,6 +222,33 @@ export interface LogEntry {
   message: string;
 }
 
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "downloading"
+  | "ready_to_install"
+  | "installing"
+  | "error";
+
+export interface UpdateStatusSnapshot {
+  current_version: string;
+  install_kind: "nsis_installed" | "portable_exe" | "other";
+  phase: UpdatePhase;
+  latest_version: string | null;
+  min_required_version: string | null;
+  force_update: boolean;
+  release_notes: string;
+  pub_date: string | null;
+  download_url: string | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  staged_file: string | null;
+  dismissed_version: string | null;
+  last_checked_at: number | null;
+  error: string | null;
+}
+
 export interface DashboardSnapshot {
   running: boolean;
   active_node_name: string | null;
@@ -245,6 +272,7 @@ export interface DashboardSnapshot {
   sidecar_hy2_ready: boolean;
   multi_ports: MultiPortStatus[];
   recent_logs: LogEntry[];
+  update_status: UpdateStatusSnapshot;
 }
 
 export interface RouteTestResult {

@@ -32,6 +32,8 @@ pub struct TeamSubscription {
     pub loca_node: NodeConfig,
     pub vless_uri: Option<String>,
     pub hy2_uri: Option<String>,
+    #[serde(default)]
+    pub min_client_version: Option<String>,
     pub last_synced_at: u64,
 }
 
@@ -64,6 +66,8 @@ struct RemoteSubPayload {
     loca_uri: String,
     vless_uri: Option<String>,
     hy2_uri: Option<String>,
+    #[serde(default)]
+    min_client_version: Option<String>,
 }
 
 fn unix_now() -> u64 {
@@ -81,7 +85,7 @@ pub fn parse_legacy_uri(uri: &str) -> anyhow::Result<LegacyNode> {
     let protocol = match scheme.as_str() {
         "vless" => "vless",
         "hysteria2" | "hy2" => "hysteria2",
-        other => anyhow::bail!("不支持的协议前缀: {other}:// (支持 loca://, vless://, hysteria2:// 或订阅 URL)"),
+        other => anyhow::bail!("不支持的协议前缀: {other}:// (支持 cyl://, loca://, vless://, hysteria2:// 或订阅 URL)"),
     };
     let host = parsed
         .host_str()
@@ -120,9 +124,9 @@ pub async fn fetch_team_subscription(raw_url: &str) -> anyhow::Result<TeamSubscr
     let mut normalized = raw_url.trim().to_string();
     if !normalized.contains("client=") {
         if normalized.contains('?') {
-            normalized.push_str("&client=locaproxy");
+            normalized.push_str("&client=cathaysialink");
         } else {
-            normalized.push_str("?client=locaproxy");
+            normalized.push_str("?client=cathaysialink");
         }
     }
     let parsed = Url::parse(&normalized)?;
@@ -144,7 +148,7 @@ pub async fn fetch_team_subscription(raw_url: &str) -> anyhow::Result<TeamSubscr
     }
 
     let req = format!(
-        "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: LocaProxy/2.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: CathaysiaLink/2.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
 
     let tcp = tokio::time::timeout(
@@ -217,6 +221,7 @@ pub async fn fetch_team_subscription(raw_url: &str) -> anyhow::Result<TeamSubscr
         loca_node,
         vless_uri: payload.vless_uri,
         hy2_uri: payload.hy2_uri,
+        min_client_version: payload.min_client_version,
         last_synced_at: unix_now(),
     })
 }

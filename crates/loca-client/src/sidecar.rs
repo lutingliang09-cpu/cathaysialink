@@ -53,9 +53,17 @@ pub fn find_client_sidecar_binary(name: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(PathBuf::from(&appdata).join("CathaysiaLink").join("bin").join(&exe_name));
         candidates.push(PathBuf::from(appdata).join("LocaProxy").join("bin").join(&exe_name));
     }
     if let Ok(home) = std::env::var("HOME") {
+        candidates.push(
+            PathBuf::from(&home)
+                .join(".config")
+                .join("cathaysialink")
+                .join("bin")
+                .join(&exe_name),
+        );
         candidates.push(
             PathBuf::from(home)
                 .join(".config")
@@ -107,7 +115,7 @@ pub async fn start_sidecar_for_uri(uri: &str, work_dir: &Path) -> anyhow::Result
         "vless" => {
             let bin = find_client_sidecar_binary("xray").ok_or_else(|| {
                 anyhow::anyhow!(
-                    "未检测到 xray 内核文件（请将 xray.exe 放到 LocaProxy 同目录或 %APPDATA%\\LocaProxy\\bin\\）"
+                    "未检测到 xray 内核文件（请将 xray.exe 放到 CathaysiaLink 同目录或 %APPDATA%\\CathaysiaLink\\bin\\）"
                 )
             })?;
             let cfg_json = build_xray_client_json(&parsed, socks_port)?;
@@ -139,7 +147,7 @@ pub async fn start_sidecar_for_uri(uri: &str, work_dir: &Path) -> anyhow::Result
         "hysteria2" | "hy2" => {
             let bin = find_client_sidecar_binary("hysteria").ok_or_else(|| {
                 anyhow::anyhow!(
-                    "未检测到 hysteria 内核文件（请将 hysteria.exe 放到 LocaProxy 同目录或 %APPDATA%\\LocaProxy\\bin\\）"
+                    "未检测到 hysteria 内核文件（请将 hysteria.exe 放到 CathaysiaLink 同目录或 %APPDATA%\\CathaysiaLink\\bin\\）"
                 )
             })?;
             let yaml = build_hy2_client_yaml(&parsed, socks_port)?;

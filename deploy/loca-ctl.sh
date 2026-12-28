@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # ==============================================================================
-# loca-ctl — LocaProxy v2.0 / LocaPanel 终端运维菜单
+# loca-ctl — CathaysiaLink / CathaysiaPanel 终端运维菜单
 # ==============================================================================
 
 BIN="/usr/local/bin/loca-server"
 DATA_DIR="/etc/locaproxy"
-REPO="${LOCA_REPO:-lutingliang09-cpu/locaproxy}"
+REPO="${LOCA_REPO:-lutingliang09-cpu/cathaysialink}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -21,11 +21,11 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 while true; do
-  echo -e "\n${CYAN}============= LocaPanel v2.0 运维管理菜单 (loca-ctl) =============${NC}"
-  echo "  1. 查看 LocaPanel 面板登录地址、端口与国家线路列表"
-  echo "  2. 查看服务运行状态 (LocaProto / Xray / Hysteria2 / 端口跳跃)"
+  echo -e "\n${CYAN}============= CathaysiaPanel v2.1 运维管理菜单 (loca-ctl) =============${NC}"
+  echo "  1. 查看 CathaysiaPanel 面板登录地址、端口与国家线路列表"
+  echo "  2. 查看服务运行状态 (CYL-Proto / Xray / Hysteria2 / 端口跳跃)"
   echo "  3. 启动 / 重启 / 停止 loca-server"
-  echo "  4. 重置 LocaPanel 管理员登录密码"
+  echo "  4. 重置 CathaysiaPanel 管理员登录密码"
   echo "  5. 一键运行 vps-net-tune.sh 深度网络内核优化"
   echo "  6. 更新 loca-server / Xray / Hysteria2 到最新版"
   echo "  7. 查看实时运行日志 (Ctrl+C 返回)"

@@ -166,7 +166,10 @@ async fn public_subscription(
     };
 
     let client = q.client.as_deref().unwrap_or("shadowrocket");
-    if client.eq_ignore_ascii_case("locaproxy") {
+    if client.eq_ignore_ascii_case("cathaysialink")
+        || client.eq_ignore_ascii_case("cyl")
+        || client.eq_ignore_ascii_case("locaproxy")
+    {
         match db.build_desktop_sub_payload(line) {
             Ok(payload) => Json(payload).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -572,6 +575,7 @@ struct UpdateSettingsReq {
     hy2_port: Option<u16>,
     hy2_hop_range: Option<Option<(u16, u16)>>,
     hy2_sni: Option<String>,
+    min_client_version: Option<String>,
 }
 
 async fn api_update_settings(
@@ -635,6 +639,14 @@ async fn api_update_settings(
         }
         if let Some(s) = req.hy2_sni.filter(|s| !s.trim().is_empty()) {
             db.server.hy2_sni = s;
+        }
+        if let Some(min_v) = req.min_client_version {
+            let trimmed = min_v.trim().trim_start_matches(['v', 'V']);
+            db.server.min_client_version = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         state.orchestrator.ensure_crypto_materials(&mut db);
         db.save_atomic(&state.db_path)

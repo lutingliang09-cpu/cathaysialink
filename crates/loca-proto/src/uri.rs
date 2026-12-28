@@ -60,15 +60,19 @@ pub fn encode_loca_uri(node: &NodeConfig) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Decode a `loca://` share URI into a `NodeConfig`.
+/// Decode a `cyl://` or `loca://` share URI into a `NodeConfig`.
 pub fn decode_loca_uri(uri: &str) -> Result<NodeConfig> {
     let trimmed = uri.trim();
-    if !trimmed.starts_with("loca://") {
+    let normalized = if let Some(rest) = trimmed.strip_prefix("cyl://") {
+        format!("loca://{rest}")
+    } else if trimmed.starts_with("loca://") {
+        trimmed.to_string()
+    } else {
         return Err(ProtoError::InvalidUri(
-            "URI must start with loca://".into(),
+            "URI must start with cyl:// or loca://".into(),
         ));
-    }
-    let url = Url::parse(trimmed).map_err(|e| ProtoError::InvalidUri(e.to_string()))?;
+    };
+    let url = Url::parse(&normalized).map_err(|e| ProtoError::InvalidUri(e.to_string()))?;
     let host = url
         .host_str()
         .ok_or_else(|| ProtoError::InvalidUri("missing host".into()))?

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>LocaPanel · MCN 多国家跨境专线管理台</title>
+<title>CathaysiaPanel · CathaysiaLink 多国家跨境专线管理台</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -298,8 +298,8 @@
 
 <div id="loginView">
   <div class="login-card">
-    <div class="login-logo">⚡ LocaPanel <span class="badge badge-blue">v2.0 MCN</span></div>
-    <div class="login-sub">多国家跨境加速专线 · 统一编排 LocaProto + VLESS + Hysteria2</div>
+    <div class="login-logo">⚡ CathaysiaPanel <span class="badge badge-blue">CYL v2.1</span></div>
+    <div class="login-sub">CathaysiaLink 多国家跨境专线 · 统一编排 CYL-Proto + VLESS + Hysteria2</div>
     <div class="field">
       <label>管理员账号</label>
       <input id="loginUser" value="admin" autocomplete="username" />
@@ -316,8 +316,8 @@
 <div id="appView" class="hidden">
   <header>
     <div class="brand">
-      ⚡ LocaPanel
-      <span class="badge badge-blue">MCN 多国专线 v2.0</span>
+      ⚡ CathaysiaPanel
+      <span class="badge badge-blue">CathaysiaLink v2.1</span>
       <span id="hdrHost" class="badge badge-gray"></span>
     </div>
     <div class="nav-tabs">
@@ -340,7 +340,7 @@
       <div class="kpi">
         <div class="kpi-label">累计总流量（三协议合并）</div>
         <div class="kpi-val" id="kpiTraffic">-</div>
-        <div class="kpi-sub" id="kpiSessions">LocaProto 实时在线会话: 0</div>
+        <div class="kpi-sub" id="kpiSessions">CYL-Proto 实时在线会话: 0</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">VPS CPU / 内存占用</div>
@@ -371,7 +371,7 @@
     <!-- Tab 2: Settings -->
     <div id="tabSettings" class="hidden">
       <div class="settings-card">
-        <h3>🌐 公网地址、伪装与 LocaProto v1.3 主通道</h3>
+        <h3>🌐 公网地址、伪装与 CYL-Proto v1.3 主通道</h3>
         <div class="row2">
           <div class="field"><label>VPS 公网 IP / 域名</label><input id="setPublicHost" /></div>
           <div class="field"><label>节点名称前缀（对员工掩码显示）</label><input id="setNodeName" /></div>
@@ -392,9 +392,10 @@
           <div class="field"><label>证书 fullchain.pem 路径</label><input id="setCertPath" /></div>
           <div class="field"><label>私钥 privkey.pem 路径</label><input id="setKeyPath" /></div>
         </div>
-        <div class="row2">
-          <div class="field"><label>LocaProto UDP 端口跳跃区间 (如 30000-39999)</label><input id="setLocaHop" /></div>
+        <div class="row3">
+          <div class="field"><label>CYL-Proto UDP 端口跳跃区间 (如 30000-39999)</label><input id="setLocaHop" /></div>
           <div class="field"><label>自定义订阅外部 URL 前缀（选填，留空自动用公网IP）</label><input id="setSubBase" placeholder="例如 https://sub.yourdomain.com:20530" /></div>
+          <div class="field"><label>强制桌面端最低版本（选填，留空跟随 GitHub）</label><input id="setMinClientVer" placeholder="例如 2.1.0（低于此版本将强制更新）" /></div>
         </div>
       </div>
 
@@ -529,8 +530,8 @@
     </div>
 
     <div class="share-box">
-      <div style="font-weight:700;font-size:13px;color:#60a5fa;">💻 电脑端「团队订阅链接」（发给该国 10~60 台 LocaProxy 桌面端）</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">自动包含 LocaProto 主线 + VLESS/Hy2 故障热备，对员工隐藏底层 IP 与住宅密码，到期/改 IP 自动热同步</div>
+      <div style="font-weight:700;font-size:13px;color:#60a5fa;">💻 电脑端「团队订阅链接」（发给该国 10~60 台 CathaysiaLink 桌面端）</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">自动包含 CYL-Proto 主线 + VLESS/Hy2 故障热备，对员工隐藏底层 IP 与住宅密码，到期/改 IP 自动热同步</div>
       <div class="share-url" id="shDesktopSub"></div>
       <button class="btn btn-sm btn-primary" onclick="copyText('shDesktopSub')">复制电脑端订阅链接</button>
     </div>
@@ -551,7 +552,7 @@
 
     <div class="share-box">
       <div style="font-weight:700;font-size:13px;color:#c084fc;">🔗 单协议独立节点链接（调试 / 手动导入备用）</div>
-      <div style="margin-top:8px;font-size:12px;color:var(--muted);">LocaProto 主协议 (`loca://`)</div>
+      <div style="margin-top:8px;font-size:12px;color:var(--muted);">CYL-Proto 主协议 (`loca://` / `cyl://`)</div>
       <div class="share-url" id="shLocaUri"></div>
       <button class="btn btn-sm" onclick="copyText('shLocaUri')">复制 loca://</button>
 
@@ -675,7 +676,7 @@ function renderOverview(ov) {
     (ov.expiring_soon_lines > 0 ? `<span style="color:#fbbf24;">⚠️ ${ov.expiring_soon_lines} 条 3 天内到期</span> · ` : '') +
     (ov.expired_or_over_quota > 0 ? `<span style="color:#f87171;">${ov.expired_or_over_quota} 条已停/超限</span>` : '全部线路状态良好');
   document.getElementById('kpiTraffic').textContent = fmtBytes(ov.total_used_bytes);
-  document.getElementById('kpiSessions').textContent = `LocaProto 实时在线会话: ${ov.active_loca_sessions}`;
+  document.getElementById('kpiSessions').textContent = `CYL-Proto 实时在线会话: ${ov.active_loca_sessions}`;
   document.getElementById('kpiSys').textContent = `${ov.system.cpu_pct.toFixed(0)}% · ${ov.system.mem_used_mb}/${ov.system.mem_total_mb} MB`;
   const days = Math.floor(ov.system.uptime_secs / 86400);
   const hrs = Math.floor((ov.system.uptime_secs % 86400) / 3600);
@@ -684,7 +685,7 @@ function renderOverview(ov) {
   document.getElementById('kpiSyncErr').textContent = ov.engines.last_sync_error || "三核协同运行正常";
 
   const pills = [];
-  pills.push(`<span class="badge badge-green">⚡ LocaProto v1.3 · TCP/UDP :${ov.loca_tcp_port}</span>`);
+  pills.push(`<span class="badge badge-green">⚡ CYL-Proto v1.3 · TCP/UDP :${ov.loca_tcp_port}</span>`);
   if (ov.engines.xray_running) {
     pills.push(`<span class="badge badge-green">🛡️ Xray VLESS+XHTTP+REALITY · TCP :${ov.vless_port}</span>`);
   } else {
@@ -979,6 +980,7 @@ async function loadSettings() {
   document.getElementById('setCertPath').value = s.server.cert_path || '';
   document.getElementById('setKeyPath').value = s.server.key_path || '';
   document.getElementById('setLocaHop').value = fmtRange(s.server.loca_udp_hop_range);
+  document.getElementById('setMinClientVer').value = s.server.min_client_version || '';
   document.getElementById('setVlessEn').value = String(s.server.vless_enabled);
   document.getElementById('setVlessPort').value = s.server.vless_port;
   document.getElementById('setVlessSni').value = s.server.vless_sni;
@@ -1007,6 +1009,7 @@ async function saveSettings() {
     hy2_port: parseInt(document.getElementById('setHy2Port').value, 10) || 8443,
     hy2_hop_range: parseRange(document.getElementById('setHy2Hop').value),
     hy2_sni: document.getElementById('setHy2Sni').value.trim(),
+    min_client_version: document.getElementById('setMinClientVer').value.trim(),
   };
   await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(payload) });
   toast('全局设置已保存，三协议内核与端口跳跃已同步！');

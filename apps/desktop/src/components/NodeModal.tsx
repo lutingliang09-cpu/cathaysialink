@@ -80,8 +80,8 @@ export const NodeModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
           target_bps: Math.round(((Number(bwMbps) || 200) * 1_000_000) / 8),
           max_brutal_multiplier: 1.55,
           queue_delay_threshold_ms: 85,
-          qos_loss_threshold: 0.45,
-          qos_trigger_ms: 1500,
+          qos_loss_threshold: 0.28,
+          qos_trigger_ms: 650,
         },
         fec: {
           enabled: true,
@@ -100,7 +100,7 @@ export const NodeModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
     <div className="modal-backdrop" onClick={onClose}>
       <form className="modal-box" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className="section-head" style={{ marginBottom: 0 }}>
-          <div className="section-title">{initial ? "编辑节点配置" : "手动添加 LocaProto 节点"}</div>
+          <div className="section-title">{initial ? "编辑节点配置" : "手动添加 CYL-Proto 节点"}</div>
           <button type="button" className="btn" style={{ padding: "5px 8px" }} onClick={onClose}>
             <X size={15} />
           </button>

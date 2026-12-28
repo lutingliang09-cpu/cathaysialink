@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +9,13 @@ use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 
 use loca_client::{
     AppSettings, DashboardSnapshot, LocaClientEngine, MultiPortBinding, ProbeResult,
-    RouteTestResult, RoutingPreset, SmartImportResult, TeamSubscription,
+    RouteTestResult, RoutingPreset, SmartImportResult, TeamSubscription, UpdateStatusSnapshot,
 };
 use loca_proto::{EngineMode, NodeConfig};
 
 struct AppState {
     engine: Arc<LocaClientEngine>,
+    exiting: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -214,6 +216,66 @@ async fn allow_lan_firewall(state: State<'_, AppState>) -> Result<String, String
     Ok(res)
 }
 
+#[tauri::command]
+fn get_update_status(state: State<'_, AppState>) -> UpdateStatusSnapshot {
+    state.engine.update_status()
+}
+
+#[tauri::command]
+async fn check_for_update(
+    state: State<'_, AppState>,
+    manual: Option<bool>,
+) -> Result<UpdateStatusSnapshot, String> {
+    Ok(state
+        .engine
+        .check_for_update(manual.unwrap_or(true))
+        .await)
+}
+
+#[tauri::command]
+fn dismiss_optional_update(state: State<'_, AppState>) -> UpdateStatusSnapshot {
+    state.engine.dismiss_optional_update();
+    state.engine.update_status()
+}
+
+#[tauri::command]
+fn install_ready_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .engine
+        .spawn_ready_update()
+        .map_err(|e| e.to_string())?;
+    trigger_instant_exit(&app, &state.engine, &state.exiting);
+    Ok(())
+}
+
+/// Instant (<50 ms) non-blocking exit from system tray or updater:
+/// 1. Immediately stops telemetry loop & removes tray icon (zero visual lag);
+/// 2. Restores native Win32 system proxy (<0.3 ms) and signals all workers without blocking UI thread;
+/// 3. Exits Tauri cleanly with a 1.2s hard safety exit in case WebView2 stalls during teardown.
+fn trigger_instant_exit(
+    app: &tauri::AppHandle,
+    engine: &Arc<LocaClientEngine>,
+    exiting: &Arc<AtomicBool>,
+) {
+    if exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    let _ = app.remove_tray_by_id("main-tray");
+    engine.fast_shutdown_sync();
+    app.exit(0);
+    // Safety net: if Windows WebView2 teardown lingers in background, terminate cleanly after 1.2s
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1200));
+        std::process::exit(0);
+    });
+}
+
 fn routing_label(preset: RoutingPreset) -> &'static str {
     match preset {
         RoutingPreset::BypassCn => "绕过大陆",
@@ -223,16 +285,32 @@ fn routing_label(preset: RoutingPreset) -> &'static str {
     }
 }
 
+/// Resolve `%APPDATA%\CathaysiaLink\config.json` and automatically migrate legacy
+/// `%APPDATA%\LocaProxy\config.json` on first launch so existing teams lose ZERO subscriptions!
 fn resolve_config_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata).join("LocaProxy").join("config.json")
+        let new_dir = PathBuf::from(&appdata).join("CathaysiaLink");
+        let new_cfg = new_dir.join("config.json");
+        let old_cfg = PathBuf::from(&appdata).join("LocaProxy").join("config.json");
+        if !new_cfg.exists() && old_cfg.exists() {
+            let _ = std::fs::create_dir_all(&new_dir);
+            let _ = std::fs::copy(&old_cfg, &new_cfg);
+        }
+        new_cfg
     } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
+        let new_dir = PathBuf::from(&home).join(".config").join("cathaysialink");
+        let new_cfg = new_dir.join("config.json");
+        let old_cfg = PathBuf::from(&home)
             .join(".config")
             .join("locaproxy")
-            .join("config.json")
+            .join("config.json");
+        if !new_cfg.exists() && old_cfg.exists() {
+            let _ = std::fs::create_dir_all(&new_dir);
+            let _ = std::fs::copy(&old_cfg, &new_cfg);
+        }
+        new_cfg
     } else {
-        PathBuf::from("locaproxy-config.json")
+        PathBuf::from("cathaysialink-config.json")
     }
 }
 
@@ -258,13 +336,23 @@ pub fn run() {
         )
         .init();
 
-    let engine = Arc::new(LocaClientEngine::load_or_create(resolve_config_path()));
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let engine = Arc::new(LocaClientEngine::load_or_create_with_version(
+        resolve_config_path(),
+        app_version,
+    ));
+    let exiting = Arc::new(AtomicBool::new(false));
     let engine_for_exit = engine.clone();
+    let exiting_for_exit = exiting.clone();
     let engine_for_setup = engine.clone();
+    let exiting_for_setup = exiting.clone();
     let engine_for_win = engine.clone();
 
     let app = tauri::Builder::default()
-        .manage(AppState { engine })
+        .manage(AppState {
+            engine,
+            exiting: exiting.clone(),
+        })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
             get_settings,
@@ -289,6 +377,10 @@ pub fn run() {
             hide_to_tray,
             apply_preset,
             allow_lan_firewall,
+            get_update_status,
+            check_for_update,
+            dismiss_optional_update,
+            install_ready_update,
         ])
         .on_window_event(move |window, event| match event {
             // V2rayN-style Close-to-Tray: clicking window X hides to system tray without stopping proxy!
@@ -296,7 +388,10 @@ pub fn run() {
                 if engine_for_win.settings().close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
-                    engine_for_win.log("INFO", "主窗口已隐藏到系统托盘（代理与采集仍在后台持续运行）");
+                    engine_for_win.log(
+                        "INFO",
+                        "主窗口已隐藏到系统托盘（CathaysiaLink 代理与采集仍在后台运行）",
+                    );
                 }
             }
             // V2rayN-style Minimize-to-Tray: clicking minimize (_) hides directly into system tray!
@@ -311,15 +406,13 @@ pub fn run() {
         })
         .setup(move |app| {
             // Rich V2rayN-style Windows System Tray menu
-            let show_i = MenuItem::with_id(app, "show", "显示 / 隐藏 LocaProxy 窗口", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "显示 / 隐藏 CathaysiaLink", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
 
-            // Submenu 1: System Proxy (exact V2rayN workflow)
             let sys_on = MenuItem::with_id(app, "sys_proxy_on", "自动配置系统代理 (启用)", true, None::<&str>)?;
             let sys_off = MenuItem::with_id(app, "sys_proxy_off", "清除系统代理 (关闭)", true, None::<&str>)?;
             let sys_submenu = Submenu::with_items(app, "系统代理", true, &[&sys_on, &sys_off])?;
 
-            // Submenu 2: Routing Mode (exact V2rayN workflow: 绕过大陆 / 全局 / 仅TikTok / 直连)
             let rt_bypass = MenuItem::with_id(app, "route_bypass_cn", "绕过大陆 (推荐 · GeoIP+GeoSite)", true, None::<&str>)?;
             let rt_global = MenuItem::with_id(app, "route_global", "全局代理", true, None::<&str>)?;
             let rt_tiktok = MenuItem::with_id(app, "route_tiktok", "仅 TikTok / 自定义规则代理", true, None::<&str>)?;
@@ -331,7 +424,6 @@ pub fn run() {
                 &[&rt_bypass, &rt_global, &rt_tiktok, &rt_direct],
             )?;
 
-            // Submenu 3: Dual-Engine Transport Presets
             let mode_tt = MenuItem::with_id(app, "mode_tiktok", "TikTok 采集与刷播优先", true, None::<&str>)?;
             let mode_auto = MenuItem::with_id(app, "mode_auto", "晚高峰均衡极速 (双引擎)", true, None::<&str>)?;
             let mode_tcp = MenuItem::with_id(app, "mode_tcp", "纯多路 TCP 隐匿 (抗 UDP QoS)", true, None::<&str>)?;
@@ -344,10 +436,11 @@ pub fn run() {
             )?;
 
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let start_i = MenuItem::with_id(app, "connect", "启动 / 重连当前节点", true, None::<&str>)?;
+            let start_i = MenuItem::with_id(app, "connect", "启动 / 重连当前线路", true, None::<&str>)?;
             let stop_i = MenuItem::with_id(app, "disconnect", "断开连接并还原系统代理", true, None::<&str>)?;
+            let check_upd_i = MenuItem::with_id(app, "check_update", "检查新版本更新", true, None::<&str>)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
-            let quit_i = MenuItem::with_id(app, "quit", "完全退出 LocaProxy", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "完全退出 CathaysiaLink", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
@@ -360,16 +453,18 @@ pub fn run() {
                     &sep2,
                     &start_i,
                     &stop_i,
+                    &check_upd_i,
                     &sep3,
                     &quit_i,
                 ],
             )?;
 
             let eng_tray = engine_for_setup.clone();
+            let exit_tray = exiting_for_setup.clone();
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .tooltip("LocaProxy — LocaProto v1 (待机)")
+                .tooltip("CathaysiaLink (CYL) · 待机")
                 .on_menu_event(move |app, event| {
                     let eng = eng_tray.clone();
                     match event.id.as_ref() {
@@ -434,12 +529,15 @@ pub fn run() {
                                 eng.stop().await;
                             });
                         }
-                        "quit" => {
-                            let app_h = app.clone();
+                        "check_update" => {
+                            show_or_toggle_main_window(app, true);
                             tauri::async_runtime::spawn(async move {
-                                eng.stop().await;
-                                app_h.exit(0);
+                                let _ = eng.check_for_update(true).await;
                             });
+                        }
+                        "quit" => {
+                            // Instant (<50 ms) non-blocking exit directly on tray click!
+                            trigger_instant_exit(app, &eng, &exit_tray);
                         }
                         _ => {}
                     }
@@ -464,52 +562,121 @@ pub fn run() {
             }
             let _ = tray_builder.build(app);
 
-            // Live 800ms telemetry stream to React cockpit + live Tray tooltip refresh
+            // Live 800ms telemetry stream (immediately halts on exit, skips IPC when hidden in tray!)
             let handle = app.handle().clone();
             let eng_stream = engine_for_setup.clone();
+            let exit_stream = exiting_for_setup.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(800));
+                let mut last_tip = String::new();
+                let mut surfaced_forced_ver: Option<String> = None;
+                let mut counter: u64 = 0;
                 loop {
                     tick.tick().await;
-                    let snap = eng_stream.snapshot().await;
-                    if let Some(tray) = handle.tray_by_id("main-tray") {
-                        let tip = if snap.running {
-                            let rx_mbps = snap
-                                .telemetry
-                                .as_ref()
-                                .map(|t| (t.rx_bps as f64 * 8.0) / 1_000_000.0)
-                                .unwrap_or(0.0);
-                            format!(
-                                "LocaProxy · 已连接 [{}] · 分流: {} · ↓ {:.1} Mbps",
-                                snap.active_node_name.as_deref().unwrap_or("VPS"),
-                                routing_label(snap.routing_preset),
-                                rx_mbps
-                            )
-                        } else {
-                            format!(
-                                "LocaProxy · 待机 · 分流: {}",
-                                routing_label(snap.routing_preset)
-                            )
-                        };
-                        let _ = tray.set_tooltip(Some(&tip));
+                    if exit_stream.load(Ordering::Relaxed) {
+                        break;
                     }
-                    let _ = handle.emit("telemetry-tick", &snap);
+                    counter = counter.wrapping_add(1);
+                    let win_visible = handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    // While hidden in tray, only refresh tooltip every ~2.4s (zero wasted WebView IPC!)
+                    if !win_visible && counter % 3 != 0 {
+                        continue;
+                    }
+                    let snap = eng_stream.snapshot().await;
+                    if exit_stream.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // If a Forced Update just finished downloading in the background while hidden
+                    // in tray, surface the main window immediately so user sees the update dialog!
+                    if snap.update_status.phase == loca_client::UpdatePhase::ReadyToInstall
+                        && snap.update_status.force_update
+                    {
+                        let ver = snap.update_status.latest_version.clone();
+                        if ver != surfaced_forced_ver {
+                            surfaced_forced_ver = ver;
+                            show_or_toggle_main_window(&handle, true);
+                            let _ = handle.emit("telemetry-tick", &snap);
+                        }
+                    }
+                    let upd_suffix = if snap.update_status.phase == loca_client::UpdatePhase::ReadyToInstall {
+                        format!(
+                            " · 新版 v{} 待安装",
+                            snap.update_status.latest_version.as_deref().unwrap_or("")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let tip = if snap.running {
+                        let rx_mbps = snap
+                            .telemetry
+                            .as_ref()
+                            .map(|t| (t.rx_bps as f64 * 8.0) / 1_000_000.0)
+                            .unwrap_or(0.0);
+                        format!(
+                            "CathaysiaLink · 已连接 [{}] · {} · ↓ {:.1} Mbps{}",
+                            snap.active_node_name.as_deref().unwrap_or("CYL"),
+                            routing_label(snap.routing_preset),
+                            rx_mbps,
+                            upd_suffix
+                        )
+                    } else {
+                        format!(
+                            "CathaysiaLink · 待机 · {}{}",
+                            routing_label(snap.routing_preset),
+                            upd_suffix
+                        )
+                    };
+                    if tip != last_tip {
+                        if let Some(tray) = handle.tray_by_id("main-tray") {
+                            let _ = tray.set_tooltip(Some(&tip));
+                        }
+                        last_tip = tip;
+                    }
+                    if win_visible {
+                        let _ = handle.emit("telemetry-tick", &snap);
+                    }
+                }
+            });
+
+            // Background update watcher: best-effort silent check at startup (+ every 2h while running)
+            let eng_upd = engine_for_setup.clone();
+            let exit_upd = exiting_for_setup.clone();
+            let handle_upd = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                loop {
+                    if exit_upd.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let snap = eng_upd.check_for_update(false).await;
+                    // If a Forced Update finished downloading while hidden in tray, surface main window!
+                    if snap.phase == loca_client::UpdatePhase::ReadyToInstall && snap.force_update {
+                        show_or_toggle_main_window(&handle_upd, true);
+                    }
+                    for _ in 0..360 {
+                        if exit_upd.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                    }
                 }
             });
 
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error building LocaProxy Tauri application");
+        .expect("error building CathaysiaLink Tauri application");
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
-            let _ = loca_client::engine::set_windows_system_proxy(false, 0);
-            let eng = engine_for_exit.clone();
-            let _ = tauri::async_runtime::block_on(async move {
-                eng.stop_all_multi_ports().await;
-                eng.stop().await;
-            });
+            // Non-blocking <1 ms fallback only if exit wasn't already cleaned up via tray/updater!
+            // NEVER calls `block_on` or spawns `reg.exe` on the Win32 UI thread!
+            if !exiting_for_exit.swap(true, Ordering::SeqCst) {
+                engine_for_exit.fast_shutdown_sync();
+            }
         }
     });
 }

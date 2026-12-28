@@ -5,6 +5,7 @@ pub mod router;
 pub mod sidecar;
 pub mod subscription;
 pub mod tun;
+pub mod updater;
 
 pub use engine::{
     ActiveSubscriptionSummary, AppSettings, DashboardSnapshot, LocaClientEngine, LogEntry,
@@ -24,3 +25,4 @@ pub use subscription::{
     fetch_team_subscription, parse_legacy_uri, LegacyNode, TeamSubscription,
 };
 pub use tun::{start_wintun_mode, TunHandle};
+pub use updater::{InstallKind, UpdateManager, UpdatePhase, UpdateStatusSnapshot};
