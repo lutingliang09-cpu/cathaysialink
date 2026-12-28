@@ -27,9 +27,9 @@ impl Default for SchedulerConfig {
         Self {
             mode: EngineMode::AutoAdaptive,
             congestion: CongestionConfig::default(),
-            dead_timeout_ms: 3_000,
+            dead_timeout_ms: 6_000,
             tail_hedging: true,
-            max_hedge_ratio: 0.05,
+            max_hedge_ratio: 0.03,
         }
     }
 }
@@ -55,6 +55,10 @@ pub struct CarrierSlot {
     /// Consecutive send/recv silence start while frames were sent.
     pub unacked_since: Option<Instant>,
     pub rr_penalty: u64,
+    /// Exponential cooldown deadline after `TurboUdp` hits `QosStatus::Throttled`.
+    pub throttled_until: Option<Instant>,
+    pub throttle_strikes: u32,
+    pub clean_active_since: Option<Instant>,
 }
 
 impl CarrierSlot {
@@ -72,6 +76,9 @@ impl CarrierSlot {
             last_rx_at: now,
             unacked_since: None,
             rr_penalty: 0,
+            throttled_until: None,
+            throttle_strikes: 0,
+            clean_active_since: None,
         }
     }
 
@@ -96,6 +103,26 @@ impl CarrierSlot {
             fec_recovered: self.fec_recovered,
             age_secs: self.carrier.created_at().elapsed().as_secs(),
         }
+    }
+
+    fn bdp_cap_bytes(&self) -> u64 {
+        let base_rtt_secs = (self.cc.min_rtt_ms() / 1000.0).clamp(0.04, 0.30);
+        let rate_bps = self
+            .cc
+            .delivery_rate_bps()
+            .max(self.cc.pacing_rate_bps() / 2)
+            .max(1_500_000) as f64;
+        let mut cap = (rate_bps * base_rtt_secs * 1.25).clamp(256.0 * 1024.0, 1_024.0 * 1024.0);
+        if self.health == CarrierHealth::Degraded {
+            cap = (cap * 0.65).max(160.0 * 1024.0);
+        }
+        cap as u64
+    }
+
+    fn is_tcp_bdp_full(&self, priority: Priority) -> bool {
+        priority == Priority::P2
+            && self.carrier.kind() == CarrierKind::StealthTcp
+            && self.inflight_bytes >= self.bdp_cap_bytes()
     }
 
     /// Estimated time-to-arrival (ms) for sending `frame_bytes` on this carrier.
@@ -180,12 +207,86 @@ impl CarrierPool {
     pub fn mark_dead(&self, carrier_id: u32) -> Option<Arc<dyn Carrier>> {
         let mut g = self.inner.write();
         if let Some(slot) = g.slots.get_mut(&carrier_id) {
+            if slot.health == CarrierHealth::Dead {
+                return None;
+            }
             slot.health = CarrierHealth::Dead;
             slot.carrier.close();
             let c = slot.carrier.clone();
             return Some(c);
         }
         None
+    }
+
+    pub fn carrier_inflight_bytes(&self, carrier_id: u32) -> u64 {
+        self.inner
+            .read()
+            .slots
+            .get(&carrier_id)
+            .map(|s| s.inflight_bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn carrier_bdp_cap_bytes(&self, carrier_id: u32) -> u64 {
+        let g = self.inner.read();
+        let Some(slot) = g.slots.get(&carrier_id) else {
+            return 256 * 1024;
+        };
+        slot.bdp_cap_bytes()
+    }
+
+    pub fn max_active_jitter_ms(&self) -> f64 {
+        let g = self.inner.read();
+        let mut max_jit = 0.0f64;
+        let mut any = false;
+        for slot in g.slots.values() {
+            if matches!(slot.health, CarrierHealth::Active | CarrierHealth::Warming) {
+                any = true;
+                max_jit = max_jit.max(slot.cc.jitter_ms());
+            }
+        }
+        if any {
+            max_jit
+        } else {
+            15.0
+        }
+    }
+
+    /// Prefer a clean active StealthTCP stripe for ACK return whenever UDP shows loss or degradation.
+    pub fn best_ack_carrier(&self) -> Option<(u32, CarrierKind, Arc<dyn Carrier>)> {
+        let g = self.inner.read();
+        let udp_unhealthy = g.slots.values().any(|s| {
+            s.carrier.kind() == CarrierKind::TurboUdp
+                && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
+                && (s.cc.unrecovered_loss_rate() >= 0.05 || s.health != CarrierHealth::Active)
+        });
+        if udp_unhealthy {
+            let clean_tcp = g
+                .slots
+                .values()
+                .filter(|s| {
+                    s.carrier.kind() == CarrierKind::StealthTcp
+                        && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+                })
+                .min_by(|a, b| {
+                    let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                    let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()));
+            if clean_tcp.is_some() {
+                return clean_tcp;
+            }
+        }
+        g.slots
+            .values()
+            .filter(|s| !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining))
+            .min_by(|a, b| {
+                let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()))
     }
 
     pub fn remove_dead(&self) -> Vec<u32> {
@@ -317,11 +418,72 @@ impl CarrierPool {
         }
     }
 
+    pub fn record_ack_rtt(&self, carrier_id: u32, kind: CarrierKind, sample_rtt: Duration) {
+        let now = Instant::now();
+        if let Some(slot) = self.inner.write().slots.get_mut(&carrier_id) {
+            slot.last_rx_at = now;
+            slot.unacked_since = None;
+            let effective_rtt = match kind {
+                CarrierKind::TurboUdp => {
+                    if let Some(trtt_ms) = slot.carrier.transport_rtt_ms() {
+                        Some(Duration::from_secs_f64((trtt_ms / 1000.0).clamp(0.001, 2.0)))
+                    } else {
+                        Some(sample_rtt.min(Duration::from_millis(1_200)))
+                    }
+                }
+                CarrierKind::StealthTcp => {
+                    (sample_rtt <= Duration::from_millis(600)).then_some(sample_rtt)
+                }
+            };
+            if let Some(rtt) = effective_rtt {
+                slot.cc.on_rtt_sample(rtt);
+                Self::refresh_slot_health(slot, now);
+            }
+        }
+    }
+
     fn refresh_slot_health(slot: &mut CarrierSlot, now: Instant) {
         if matches!(slot.health, CarrierHealth::Dead | CarrierHealth::Draining) {
             return;
         }
-        slot.health = match slot.cc.qos_status(now) {
+        let qos = slot.cc.qos_status(now);
+        if slot.carrier.kind() == CarrierKind::TurboUdp {
+            if qos == QosStatus::Throttled {
+                if slot.throttled_until.map(|u| now >= u).unwrap_or(true) {
+                    slot.throttle_strikes = (slot.throttle_strikes + 1).min(5);
+                    let cooldown_secs = match slot.throttle_strikes {
+                        1 => 5,
+                        2 => 8,
+                        3 => 12,
+                        _ => 15,
+                    };
+                    slot.throttled_until = Some(now + Duration::from_secs(cooldown_secs));
+                }
+                slot.clean_active_since = None;
+                slot.health = CarrierHealth::Throttled;
+                return;
+            }
+            if slot.throttled_until.map(|u| now < u).unwrap_or(false) {
+                slot.health = CarrierHealth::Throttled;
+                return;
+            }
+            slot.health = match qos {
+                QosStatus::Healthy => CarrierHealth::Active,
+                QosStatus::Congested => CarrierHealth::Degraded,
+                QosStatus::Throttled => CarrierHealth::Throttled,
+            };
+            if slot.health == CarrierHealth::Active && slot.cc.unrecovered_loss_rate() < 0.05 {
+                let since = slot.clean_active_since.get_or_insert(now);
+                if now.saturating_duration_since(*since) >= Duration::from_secs(15) {
+                    slot.throttle_strikes = 0;
+                }
+            } else {
+                slot.clean_active_since = None;
+            }
+            return;
+        }
+
+        slot.health = match qos {
             QosStatus::Healthy => CarrierHealth::Active,
             QosStatus::Congested => CarrierHealth::Degraded,
             QosStatus::Throttled => CarrierHealth::Throttled,
@@ -344,7 +506,7 @@ impl CarrierPool {
             // Asymmetric blackhole detection: if outbound frames sent on this carrier receive
             // ZERO ACKs or Pongs for `eff_timeout`, evict immediately even if inbound Pings arrive!
             let eff_timeout = if slot.carrier.kind() == CarrierKind::TurboUdp {
-                dead_timeout.min(Duration::from_millis(2_000))
+                dead_timeout.min(Duration::from_millis(3_000))
             } else {
                 dead_timeout
             };
@@ -356,6 +518,7 @@ impl CarrierPool {
                     continue;
                 }
             }
+            slot.cc.prune_and_refresh(now);
             Self::refresh_slot_health(slot, now);
         }
 
@@ -459,7 +622,7 @@ impl CarrierPool {
                 return false;
             }
             let rtt = s.carrier.transport_rtt_ms().unwrap_or_else(|| s.cc.srtt_ms());
-            rtt > min_tcp_rtt * 1.65 + 60.0
+            rtt > min_tcp_rtt * 2.0 + 120.0
         };
 
         // Soft-reserve the single lowest-RTT active TCP stripe for P0 critical traffic when >= 3
@@ -493,6 +656,7 @@ impl CarrierPool {
                 .filter(|s| {
                     !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
                         && Some(s.carrier.id()) != exclude_id
+                        && !s.is_tcp_bdp_full(priority)
                         && is_ready(s.carrier.id(), s.carrier.kind())
                         && filter(s)
                 })
@@ -545,23 +709,64 @@ impl CarrierPool {
             }
         }
 
+        let has_any_tcp = g.slots.values().any(|s| {
+            s.carrier.kind() == CarrierKind::StealthTcp
+                && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
+        });
+
+        let is_udp_blocked = |s: &CarrierSlot| -> bool {
+            if s.carrier.kind() != CarrierKind::TurboUdp
+                || !has_any_tcp
+                || !matches!(
+                    g.cfg.mode,
+                    EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority
+                )
+            {
+                return false;
+            }
+            if g.udp_failover_active || matches!(s.health, CarrierHealth::Throttled) {
+                return true;
+            }
+            match priority {
+                Priority::P0 => !matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming),
+                Priority::P1 => {
+                    s.cc.unrecovered_loss_rate() >= 0.22
+                        || matches!(s.health, CarrierHealth::Throttled)
+                }
+                Priority::P2 => {
+                    s.cc.unrecovered_loss_rate() >= 0.40
+                        || matches!(s.health, CarrierHealth::Throttled)
+                }
+            }
+        };
+
+        // When an eligible TurboUDP carrier is active in adaptive dual-engine mode, keep fresh P2
+        // bulk video exclusively on TurboUDP instead of spilling individual frames onto slower
+        // lossy StealthTCP stripes whenever UDP's pacing queue fills for 1ms (eliminating 32 MB
+        // cross-engine reorder skew and keeping StealthTCP stripes unloaded at ~136ms for P0,
+        // fast ACK return, reliable ARQ healing via `exclude_id = Some(udp_cid)`, and failover!).
+        let has_eligible_udp = matches!(
+            g.cfg.mode,
+            EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority
+        ) && g.slots.values().any(|s| {
+            s.carrier.kind() == CarrierKind::TurboUdp
+                && !matches!(
+                    s.health,
+                    CarrierHealth::Dead | CarrierHealth::Draining | CarrierHealth::Throttled
+                )
+                && !is_udp_blocked(s)
+        });
+        if priority == Priority::P2 && exclude_id.is_none() && has_eligible_udp {
+            return pick_best(&|s| {
+                s.carrier.kind() == CarrierKind::TurboUdp && !is_udp_blocked(s)
+            });
+        }
+
         if let Some(target_kind) = prefer_kind {
             if let Some(best) = pick_best(&|s| {
-                // In Dual-Engine adaptive modes, divert P2 bulk frames off TurboUDP immediately when
-                // unrecovered UDP loss >= 18% or congested while clean StealthTCP stripes are ready!
-                let udp_p2_lossy = priority == Priority::P2
-                    && matches!(
-                        g.cfg.mode,
-                        EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority
-                    )
-                    && s.carrier.kind() == CarrierKind::TurboUdp
-                    && fast_tcp_count > 0
-                    && (s.cc.unrecovered_loss_rate() >= 0.18
-                        || matches!(s.health, CarrierHealth::Degraded | CarrierHealth::Throttled));
-
                 s.carrier.kind() == target_kind
                     && !matches!(s.health, CarrierHealth::Throttled)
-                    && !udp_p2_lossy
+                    && !is_udp_blocked(s)
                     && !is_ecmp_straggler(s)
                     && !is_reserved_for_p0(s)
             }) {
@@ -578,6 +783,7 @@ impl CarrierPool {
         ) {
             if let Some(best) = pick_best(&|s| {
                 !matches!(s.health, CarrierHealth::Throttled)
+                    && !is_udp_blocked(s)
                     && !is_ecmp_straggler(s)
                     && !is_reserved_for_p0(s)
             }) {
@@ -597,19 +803,21 @@ impl CarrierPool {
                     });
                 }
                 EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority => {
-                    return pick_best(&|s| !is_ecmp_straggler(s) && !is_reserved_for_p0(s));
+                    return pick_best(&|s| {
+                        !is_udp_blocked(s) && !is_ecmp_straggler(s) && !is_reserved_for_p0(s)
+                    });
                 }
                 _ => {}
             }
         }
 
-        // Fallback to any alive ready carrier (only within allowed mode for pure TCP / pure UDP)
+        // Fallback to any alive ready carrier (never pour into Throttled/blocked UDP when TCP exists!)
         match g.cfg.mode {
             EngineMode::MultiTcpStealth => {
                 pick_best(&|s| s.carrier.kind() == CarrierKind::StealthTcp)
             }
             EngineMode::UdpTurbo => pick_best(&|s| s.carrier.kind() == CarrierKind::TurboUdp),
-            _ => pick_best(&|_| true),
+            _ => pick_best(&|s| !is_udp_blocked(s)),
         }
     }
 
@@ -638,9 +846,9 @@ impl CarrierPool {
         active_tcps
             .iter()
             .filter(|s| {
-                s.carrier.created_at().elapsed() >= Duration::from_secs(4)
+                s.carrier.created_at().elapsed() >= Duration::from_secs(20)
                     && s.carrier.transport_rtt_ms().unwrap_or_else(|| s.cc.srtt_ms())
-                        > min_rtt * 1.75 + 70.0
+                        > min_rtt * 2.5 + 150.0
             })
             .map(|s| s.carrier.id())
             .collect()

@@ -9,9 +9,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use loca_proto::logging::{tail_lines, JsonlRecorder};
 use loca_proto::{
     decode_loca_uri, encode_loca_uri, Carrier, CarrierHealth, EngineMode, LocaSession, NodeConfig,
-    ProtocolTuning, SessionRole, SessionTelemetry, TargetAddr,
+    ProtocolTuning, SessionDiagnostics, SessionRole, SessionTelemetry, TargetAddr,
 };
 use loca_transport::{ClientTransportManager, StealthTcpCarrier, TurboUdpCarrier};
 
@@ -178,6 +179,8 @@ pub struct DashboardSnapshot {
     pub multi_ports: Vec<MultiPortStatus>,
     pub recent_logs: Vec<LogEntry>,
     pub update_status: UpdateStatusSnapshot,
+    #[serde(default)]
+    pub log_dir: String,
 }
 
 struct RunningRuntime {
@@ -203,6 +206,7 @@ struct RunningMultiPort {
 /// Top-level hybrid desktop proxy controller embedded directly inside the Tauri v2 backend.
 pub struct LocaClientEngine {
     config_path: PathBuf,
+    app_version: String,
     settings: Mutex<AppSettings>,
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
     multi_ports: tokio::sync::Mutex<HashMap<String, RunningMultiPort>>,
@@ -236,6 +240,7 @@ impl LocaClientEngine {
 
         let engine = Self {
             config_path,
+            app_version: app_version.clone(),
             settings: Mutex::new(settings),
             runtime: tokio::sync::Mutex::new(None),
             multi_ports: tokio::sync::Mutex::new(HashMap::new()),
@@ -325,20 +330,75 @@ impl LocaClientEngine {
             .unwrap_or_else(|| PathBuf::from("sidecar_tmp"))
     }
 
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("logs"))
+            .unwrap_or_else(|| PathBuf::from("logs"))
+    }
+
+    pub async fn session_diagnostics(&self) -> Option<SessionDiagnostics> {
+        let g = self.runtime.lock().await;
+        g.as_ref().and_then(|rt| rt.session.as_ref().map(|s| s.diagnostics()))
+    }
+
+    pub async fn multi_port_diagnostics(&self) -> Vec<(String, SessionDiagnostics)> {
+        let mp = self.multi_ports.lock().await;
+        mp.iter()
+            .map(|(id, run)| (id.clone(), run.session.diagnostics()))
+            .collect()
+    }
+
+    /// Export a sanitized JSON diagnostic bundle (NO PSKs, passwords, or raw secret URIs).
+    pub async fn export_diagnostic_bundle(&self) -> anyhow::Result<PathBuf> {
+        let log_dir = self.log_dir();
+        std::fs::create_dir_all(&log_dir)?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let out_path = log_dir.join(format!("diag-{now_secs}.json"));
+
+        let s = self.settings();
+        let settings_summary = serde_json::json!({
+            "local_port": s.local_port,
+            "lan_share": s.lan_share,
+            "system_proxy": s.system_proxy,
+            "tun_enabled": s.tun_enabled,
+            "engine_mode": s.engine_mode,
+            "routing_preset": s.routing.preset,
+            "subscriptions_count": s.subscriptions.len(),
+            "nodes_count": s.nodes.len(),
+            "legacy_nodes_count": s.legacy_nodes.len(),
+            "multi_port_count": s.multi_port_bindings.len(),
+            "active_node_id": s.active_node_id,
+        });
+        let dashboard = self.snapshot().await;
+        let session_diag = self.session_diagnostics().await;
+        let multi_port_diags = self.multi_port_diagnostics().await;
+        let log_tail = tail_lines(&log_dir.join("cathaysialink.log"), 400).unwrap_or_default();
+
+        let bundle = serde_json::json!({
+            "version": self.app_version,
+            "exported_at_unix_secs": now_secs,
+            "settings_summary": settings_summary,
+            "dashboard": dashboard,
+            "session_diag": session_diag,
+            "multi_port_diags": multi_port_diags,
+            "log_tail": log_tail,
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&bundle)?)?;
+        self.log("INFO", format!("诊断包已导出: {}", out_path.display()));
+        Ok(out_path)
+    }
+
     pub fn log(&self, level: &str, msg: impl Into<String>) {
-        let entry = LogEntry {
-            ts_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            level: level.to_string(),
-            message: msg.into(),
-        };
-        let mut g = self.logs.lock();
-        if g.len() >= MAX_LOG_ENTRIES {
-            g.pop_front();
-        }
-        g.push_back(entry);
+        push_log(&self.logs, level, msg);
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -890,6 +950,65 @@ impl LocaClientEngine {
             ),
         );
 
+        // Spawn 1s structured JSONL telemetry recorder into `<log_dir>/telemetry.jsonl`
+        if let Some(sess_rec) = session_opt.clone() {
+            let sd_rec = failover_shutdown.clone();
+            let log_dir_rec = self.log_dir();
+            let display_rec = display_name.clone();
+            tokio::spawn(async move {
+                let Ok(recorder) = JsonlRecorder::open(&log_dir_rec, "telemetry") else {
+                    return;
+                };
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    if sd_rec.load(Ordering::Relaxed) || sess_rec.is_closed() {
+                        break;
+                    }
+                    let d = sess_rec.diagnostics();
+                    let ts_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|dur| dur.as_millis() as u64)
+                        .unwrap_or(0);
+                    recorder.record(&serde_json::json!({
+                        "ts_ms": ts_ms,
+                        "role": "client",
+                        "target": display_rec,
+                        "rx_bps": d.telemetry.rx_bps,
+                        "tx_bps": d.telemetry.tx_bps,
+                        "avg_rtt_ms": d.telemetry.avg_rtt_ms,
+                        "p0_latency_ms": d.telemetry.p0_latency_ms,
+                        "packet_loss_pct": d.telemetry.packet_loss_pct,
+                        "failover_count": d.telemetry.failover_count,
+                        "active_engine": d.telemetry.active_engine,
+                        "active_streams": d.telemetry.active_streams,
+                        "tx_queue": [d.tx_queue_p0, d.tx_queue_p1, d.tx_queue_p2],
+                        "inflight": { "total": d.inflight_total, "udp": d.inflight_udp, "tcp": d.inflight_tcp },
+                        "drops": {
+                            "tx_queue_drops": d.tx_queue_drops,
+                            "rescue_total": d.rescue_frames_total,
+                            "rescue_dropped": d.rescue_frames_dropped,
+                            "tcp_inflight_evictions": d.tcp_inflight_evictions,
+                            "reorder_limit_rejects": d.reorder_limit_rejects,
+                            "rx_cap_resets": d.rx_cap_resets,
+                        },
+                        "retx": {
+                            "arq": d.arq_retransmits,
+                            "fast": d.fast_retransmits,
+                            "hedged": d.telemetry.hedged_frames,
+                            "fec_recovered": d.telemetry.fec_recovered_frames,
+                        },
+                        "carrier_events": {
+                            "kills": d.carrier_kills,
+                            "dead_evictions": d.carrier_dead_evictions,
+                        },
+                        "stalled_streams": d.stalled_streams,
+                        "carriers": d.telemetry.carriers,
+                    }));
+                }
+            });
+        }
+
         *self.runtime.lock().await = Some(RunningRuntime {
             display_name,
             session: session_opt,
@@ -945,7 +1064,7 @@ impl LocaClientEngine {
             if let Some(mut sc) = rt.sidecar.lock().await.take() {
                 sc.stop();
             }
-            rt.inbound.stop();
+            rt.inbound.stop_and_wait().await;
             if let Some(sess) = rt.session {
                 sess.close();
             }
@@ -1412,18 +1531,25 @@ impl LocaClientEngine {
             multi_ports,
             recent_logs: logs,
             update_status: self.updater.snapshot(),
+            log_dir: self.log_dir().to_string_lossy().to_string(),
         }
     }
 }
 
 fn push_log(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: &str, msg: impl Into<String>) {
+    let message = msg.into();
+    match level {
+        "ERROR" => tracing::error!(target: "cyl_ui", "{message}"),
+        "WARN" => tracing::warn!(target: "cyl_ui", "{message}"),
+        _ => tracing::info!(target: "cyl_ui", "{message}"),
+    }
     let entry = LogEntry {
         ts_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
         level: level.to_string(),
-        message: msg.into(),
+        message,
     };
     let mut g = logs.lock();
     if g.len() >= MAX_LOG_ENTRIES {

@@ -22,7 +22,15 @@ use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
 use loca_proto::congestion::CongestionConfig;
+use loca_proto::logging::{init_logging, tail_lines, JsonlRecorder};
 use loca_proto::{
     LocaSession, ProtocolTuning, SessionRole, TargetAddr, UpstreamProxyConfig,
 };
@@ -455,13 +463,6 @@ async fn query_dns_over_udp_direct(target: &TargetAddr, query: &[u8]) -> anyhow:
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "loca_server=info,loca_transport=info,loca_proto=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
     let db_path = args
         .config
@@ -473,6 +474,17 @@ async fn main() -> anyhow::Result<()> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| args.data_dir.clone());
     std::fs::create_dir_all(&data_dir)?;
+
+    let is_oneshot_cli =
+        args.init || args.gen_config || args.panel_info || args.print_uri || args.reset_admin.is_some();
+    let log_dir = data_dir.join("logs");
+    if !is_oneshot_cli {
+        let _ = init_logging(
+            &log_dir,
+            "loca-server",
+            "loca_server=info,loca_transport=info,loca_proto=info",
+        );
+    }
 
     let orchestrator = Arc::new(Orchestrator::new(&data_dir));
     let (mut db, initial_pw) = PanelDb::load_or_create(&db_path, args.public_host.clone())?;
@@ -768,6 +780,146 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Background Task 3: 1s Server JSONL Telemetry Recorder (`<data_dir>/logs/telemetry.jsonl`)
+    {
+        let sess_rec = sessions.clone();
+        let rec_dir = log_dir.clone();
+        tokio::spawn(async move {
+            let Ok(recorder) = JsonlRecorder::open(&rec_dir, "telemetry") else {
+                warn!("Failed to open server telemetry.jsonl in {}", rec_dir.display());
+                return;
+            };
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                if sess_rec.is_empty() {
+                    continue;
+                }
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                for entry in sess_rec.iter() {
+                    let sid = *entry.key();
+                    let m = entry.value();
+                    let d = m.session.diagnostics();
+                    recorder.record(&serde_json::json!({
+                        "ts_ms": ts_ms,
+                        "role": "server",
+                        "session_id_hex": format!("{sid:#x}"),
+                        "line_id": m.line_id,
+                        "idle_secs": m.last_activity.lock().elapsed().as_secs(),
+                        "rx_bps": d.telemetry.rx_bps,
+                        "tx_bps": d.telemetry.tx_bps,
+                        "avg_rtt_ms": d.telemetry.avg_rtt_ms,
+                        "p0_latency_ms": d.telemetry.p0_latency_ms,
+                        "packet_loss_pct": d.telemetry.packet_loss_pct,
+                        "failover_count": d.telemetry.failover_count,
+                        "active_streams": d.telemetry.active_streams,
+                        "tx_queue": [d.tx_queue_p0, d.tx_queue_p1, d.tx_queue_p2],
+                        "inflight": { "total": d.inflight_total, "udp": d.inflight_udp, "tcp": d.inflight_tcp },
+                        "drops": {
+                            "tx_queue_drops": d.tx_queue_drops,
+                            "rescue_total": d.rescue_frames_total,
+                            "rescue_dropped": d.rescue_frames_dropped,
+                            "tcp_inflight_evictions": d.tcp_inflight_evictions,
+                            "reorder_limit_rejects": d.reorder_limit_rejects,
+                            "rx_cap_resets": d.rx_cap_resets,
+                        },
+                        "retx": {
+                            "arq": d.arq_retransmits,
+                            "fast": d.fast_retransmits,
+                            "hedged": d.telemetry.hedged_frames,
+                            "fec_recovered": d.telemetry.fec_recovered_frames,
+                        },
+                        "carrier_events": {
+                            "kills": d.carrier_kills,
+                            "dead_evictions": d.carrier_dead_evictions,
+                        },
+                        "stalled_streams": d.stalled_streams,
+                        "carriers": d.telemetry.carriers,
+                    }));
+                }
+            }
+        });
+    }
+
+    // Localhost-only read-only diagnostics API (default 127.0.0.1:19091)
+    {
+        #[derive(Clone)]
+        struct ServerDebugState {
+            sessions: Arc<DashMap<u64, Arc<ManagedSession>>>,
+            log_dir: PathBuf,
+        }
+        #[derive(serde::Deserialize)]
+        struct LogQuery {
+            lines: Option<usize>,
+        }
+        async fn dbg_health(State(st): State<ServerDebugState>) -> impl IntoResponse {
+            Json(serde_json::json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "log_dir": st.log_dir.to_string_lossy(),
+                "active_sessions": st.sessions.len(),
+            }))
+        }
+        async fn dbg_sessions(State(st): State<ServerDebugState>) -> impl IntoResponse {
+            let mut out = Vec::new();
+            for e in st.sessions.iter() {
+                let sid = *e.key();
+                let m = e.value();
+                out.push(serde_json::json!({
+                    "session_id_hex": format!("{sid:#x}"),
+                    "line_id": m.line_id,
+                    "idle_secs": m.last_activity.lock().elapsed().as_secs(),
+                    "diag": m.session.diagnostics(),
+                }));
+            }
+            Json(out)
+        }
+        async fn dbg_logs(
+            State(st): State<ServerDebugState>,
+            Query(q): Query<LogQuery>,
+        ) -> impl IntoResponse {
+            let max_lines = q.lines.unwrap_or(200).clamp(1, 2000);
+            let p = st.log_dir.join("loca-server.log");
+            match tail_lines(&p, max_lines) {
+                Ok(text) => (StatusCode::OK, text).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            }
+        }
+
+        let bind_str = std::env::var("CYL_SERVER_DEBUG_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:19091".into());
+        let bind_addr: SocketAddr = bind_str
+            .parse()
+            .unwrap_or_else(|_| "127.0.0.1:19091".parse().unwrap());
+        if bind_addr.ip().is_loopback() {
+            let dbg_state = ServerDebugState {
+                sessions: sessions.clone(),
+                log_dir: log_dir.clone(),
+            };
+            let dbg_router = Router::new()
+                .route("/debug/health", get(dbg_health))
+                .route("/debug/sessions", get(dbg_sessions))
+                .route("/debug/logs", get(dbg_logs))
+                .with_state(dbg_state);
+            match TcpListener::bind(bind_addr).await {
+                Ok(listener) => {
+                    info!("Server debug API listening on {bind_addr}");
+                    tokio::spawn(async move {
+                        if let Err(e) = axum::serve(listener, dbg_router).await {
+                            warn!("Server debug API error: {e}");
+                        }
+                    });
+                }
+                Err(e) => warn!("Failed to bind server debug API {bind_addr}: {e}"),
+            }
+        } else {
+            warn!("Refusing to bind server debug API to non-loopback address {bind_addr}");
+        }
+    }
+
     // Listener 1: LocaProto v1.3 Multi-Tenant TCP
     let tcp_addr = format!("0.0.0.0:{}", db.server.loca_tcp_port);
     let tcp_listener = TcpListener::bind(&tcp_addr).await?;
@@ -876,6 +1028,20 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    #[cfg(unix)]
+    let shutdown_sig = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown_sig = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
     tokio::select! {
         _ = tcp_task => {}
         _ = udp_task => {}
@@ -886,7 +1052,7 @@ async fn main() -> anyhow::Result<()> {
                 std::future::pending::<()>().await;
             }
         } => {}
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_sig => {
             info!("Shutting down loca-server & managed Xray/Hysteria2...");
         }
     }

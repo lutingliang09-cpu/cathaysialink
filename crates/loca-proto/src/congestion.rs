@@ -30,9 +30,9 @@ impl Default for CongestionConfig {
         Self {
             target_bps: 12_500_000, // 100 Mbps default ceiling
             max_brutal_multiplier: 1.55,
-            queue_delay_threshold_ms: 85,
-            qos_loss_threshold: 0.28,
-            qos_trigger_ms: 650,
+            queue_delay_threshold_ms: 65,
+            qos_loss_threshold: 0.55,
+            qos_trigger_ms: 1500,
         }
     }
 }
@@ -59,6 +59,7 @@ pub struct DelayBoundedBrutal {
     cwnd_bytes: u64,
     delivery_rate_bps: u64,
     max_delivery_bps: u64,
+    delivery_measured: bool,
     max_delivery_updated_at: Instant,
 }
 
@@ -78,6 +79,7 @@ impl DelayBoundedBrutal {
             cwnd_bytes: 128 * 1024,
             delivery_rate_bps: initial_rate,
             max_delivery_bps: initial_rate,
+            delivery_measured: false,
             max_delivery_updated_at: now,
         }
     }
@@ -103,7 +105,14 @@ impl DelayBoundedBrutal {
             self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * diff;
             self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * ms;
         }
-        self.recompute(Instant::now());
+        let now = Instant::now();
+        self.prune_samples(now);
+        self.recompute(now);
+    }
+
+    pub fn prune_and_refresh(&mut self, now: Instant) {
+        self.prune_samples(now);
+        self.recompute(now);
     }
 
     pub fn on_ack(&mut self, acked_bytes: u64, fec_recovered_bytes: u64, now: Instant) {
@@ -181,16 +190,23 @@ impl DelayBoundedBrutal {
         };
         let goodput = ((acked + fec) as f64 / span_secs) as u64;
         if goodput > 0 {
-            self.delivery_rate_bps = ((self.delivery_rate_bps as f64 * 0.65)
-                + (goodput as f64 * 0.35)) as u64;
-            if self.delivery_rate_bps >= self.max_delivery_bps
-                || now.saturating_duration_since(self.max_delivery_updated_at)
-                    >= Duration::from_secs(4)
-            {
-                self.max_delivery_bps = self.delivery_rate_bps.max(
-                    (self.max_delivery_bps as f64 * 0.90) as u64,
-                );
+            if !self.delivery_measured && (acked + fec) >= 256 * 1024 {
+                self.delivery_measured = true;
+                self.delivery_rate_bps = goodput;
+                self.max_delivery_bps = goodput;
                 self.max_delivery_updated_at = now;
+            } else {
+                self.delivery_rate_bps = ((self.delivery_rate_bps as f64 * 0.65)
+                    + (goodput as f64 * 0.35)) as u64;
+                if self.delivery_rate_bps >= self.max_delivery_bps
+                    || now.saturating_duration_since(self.max_delivery_updated_at)
+                        >= Duration::from_secs(4)
+                {
+                    self.max_delivery_bps = self.delivery_rate_bps.max(
+                        (self.max_delivery_bps as f64 * 0.90) as u64,
+                    );
+                    self.max_delivery_updated_at = now;
+                }
             }
         }
 
@@ -210,9 +226,9 @@ impl DelayBoundedBrutal {
             1.0
         };
 
-        let desired = if unrec_loss >= 0.32 && (acked + fec) >= 256 * 1024 {
-            // Real link overshoot detected: anchor smoothly just above measured delivery ceiling
-            let anchor = (self.max_delivery_bps as f64 * 1.08).clamp(500_000.0, target);
+        let desired = if unrec_loss >= 0.35 && (acked + fec) >= 128 * 1024 {
+            // Real link overshoot / heavy throttling detected: step pacing down below ceiling
+            let anchor = (self.max_delivery_bps as f64 * 0.85).clamp(200_000.0, target);
             anchor * delay_gain
         } else {
             let comp = (1.0 / (1.0 - raw_loss.min(0.35))).min(self.cfg.max_brutal_multiplier);
@@ -221,7 +237,8 @@ impl DelayBoundedBrutal {
             let effective_base = if (acked + fec) >= 512 * 1024
                 && (unrec_loss > 0.08 || queue_delay_ms > 35.0)
             {
-                (self.max_delivery_bps as f64 * 1.22).clamp(target * 0.45, target)
+                (self.max_delivery_bps as f64 * 1.18)
+                    .clamp((target * 0.15).max(1_500_000.0), target)
             } else {
                 target
             };
@@ -238,7 +255,7 @@ impl DelayBoundedBrutal {
         // Track sustained QoS throttling cliff
         let total = acked + lost + fec;
         let looks_throttled =
-            total >= 8 * 1024 && unrec_loss >= self.cfg.qos_loss_threshold;
+            total >= 16 * 1024 && unrec_loss >= self.cfg.qos_loss_threshold;
         if looks_throttled {
             if self.throttled_since.is_none() {
                 self.throttled_since = Some(now);
@@ -338,6 +355,57 @@ mod tests {
         assert_eq!(
             cc.qos_status(t0 + Duration::from_millis(1200)),
             QosStatus::Throttled
+        );
+    }
+
+    #[test]
+    fn stale_loss_burst_expires_and_recovers_healthy_status() {
+        let mut cc = DelayBoundedBrutal::new(CongestionConfig {
+            target_bps: 10_000_000,
+            qos_trigger_ms: 500,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        cc.on_rtt_sample(Duration::from_millis(150));
+        for i in 0..20 {
+            cc.on_loss(1200, t0 + Duration::from_millis(i * 40));
+        }
+        assert_eq!(cc.raw_loss_rate(), 1.0);
+        assert_eq!(
+            cc.qos_status(t0 + Duration::from_millis(1100)),
+            QosStatus::Throttled
+        );
+
+        let later = t0 + Duration::from_secs(3);
+        cc.prune_and_refresh(later);
+        assert_eq!(cc.raw_loss_rate(), 0.0);
+        assert_eq!(cc.qos_status(later), QosStatus::Healthy);
+    }
+
+    #[test]
+    fn adapts_below_high_target_ceiling_on_evening_peak_pipe() {
+        let mut cc = DelayBoundedBrutal::new(CongestionConfig {
+            target_bps: 25_000_000, // 200 Mbps VPS target
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        cc.on_rtt_sample(Duration::from_millis(140));
+        // Simulate ~6.5 MB/s (52 Mbps) evening-peak delivery with queue delay rising to ~90ms (> 65ms)
+        for i in 0..60 {
+            let t = t0 + Duration::from_millis(i * 20);
+            cc.on_ack(130_000, 0, t);
+            if i % 2 == 0 {
+                cc.on_rtt_sample(Duration::from_millis(230));
+            }
+        }
+        let rate = cc.pacing_rate_bps();
+        assert!(
+            rate < 11_000_000,
+            "pacing must adapt below old target*0.45=11.25 MB/s floor; got {rate}"
+        );
+        assert!(
+            rate >= 3_500_000,
+            "pacing must stay healthy without collapsing; got {rate}"
         );
     }
 }

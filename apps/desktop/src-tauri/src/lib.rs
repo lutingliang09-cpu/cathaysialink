@@ -251,6 +251,44 @@ fn install_ready_update(
     Ok(())
 }
 
+#[tauri::command]
+fn open_log_dir(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = state.engine.log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn export_diagnostic_bundle(state: State<'_, AppState>) -> Result<String, String> {
+    let path = state
+        .engine
+        .export_diagnostic_bundle()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Instant (<50 ms) non-blocking exit from system tray or updater:
 /// 1. Immediately stops telemetry loop & removes tray icon (zero visual lag);
 /// 2. Restores native Win32 system proxy (<0.3 ms) and signals all workers without blocking UI thread;
@@ -329,16 +367,21 @@ fn show_or_toggle_main_window(app: &tauri::AppHandle, force_show: bool) {
 }
 
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "loca_client=info,loca_transport=info,loca_proto=info".into()),
-        )
-        .init();
+    let config_path = resolve_config_path();
+    let log_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = loca_proto::logging::init_logging(
+        &log_dir,
+        "cathaysialink",
+        "loca_client=info,loca_transport=info,loca_proto=info,cyl_ui=info",
+    );
 
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let engine = Arc::new(LocaClientEngine::load_or_create_with_version(
-        resolve_config_path(),
+        config_path,
         app_version,
     ));
     let exiting = Arc::new(AtomicBool::new(false));
@@ -381,6 +424,8 @@ pub fn run() {
             check_for_update,
             dismiss_optional_update,
             install_ready_update,
+            open_log_dir,
+            export_diagnostic_bundle,
         ])
         .on_window_event(move |window, event| match event {
             // V2rayN-style Close-to-Tray: clicking window X hides to system tray without stopping proxy!
@@ -640,6 +685,28 @@ pub fn run() {
                     }
                 }
             });
+
+            // Start localhost read-only diagnostic API (and optional CYL_LAB_CONTROL=1 on loopback)
+            let eng_dbg = engine_for_setup.clone();
+            tauri::async_runtime::spawn(async move {
+                let bind_str = std::env::var("CYL_DEBUG_LISTEN")
+                    .unwrap_or_else(|_| "127.0.0.1:19090".into());
+                let bind_addr: std::net::SocketAddr = bind_str
+                    .parse()
+                    .unwrap_or_else(|_| "127.0.0.1:19090".parse().unwrap());
+                let allow_lab = std::env::var("CYL_LAB_CONTROL").as_deref() == Ok("1")
+                    && bind_addr.ip().is_loopback();
+                let _ = loca_client::start_client_debug_server(eng_dbg, bind_addr, allow_lab);
+            });
+
+            // Optional hands-free auto-connect for automated test lab restarts
+            if std::env::var("CYL_AUTO_CONNECT").as_deref() == Ok("1") {
+                let eng_ac = engine_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let _ = eng_ac.start(None).await;
+                });
+            }
 
             // Background update watcher: best-effort silent check at startup (+ every 2h while running)
             let eng_upd = engine_for_setup.clone();

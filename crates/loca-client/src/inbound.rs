@@ -223,6 +223,8 @@ impl ProxyBackend {
 /// Handle to stop the running mixed HTTP+SOCKS5 inbound listener cleanly.
 pub struct InboundHandle {
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    accept_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub lan_tracker: Arc<LanTracker>,
     pub bound_addr: SocketAddr,
 }
@@ -230,6 +232,20 @@ pub struct InboundHandle {
 impl InboundHandle {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        if let Some(h) = self.accept_task.lock().take() {
+            h.abort();
+        }
+    }
+
+    /// Stop the listener and wait until its bound `TcpListener` socket is fully released.
+    pub async fn stop_and_wait(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        let handle = self.accept_task.lock().take();
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+        }
     }
 }
 
@@ -266,9 +282,32 @@ pub async fn start_mixed_inbound_backend(
     router: Arc<Router>,
 ) -> anyhow::Result<InboundHandle> {
     let bind_ip = if lan_share { "0.0.0.0" } else { "127.0.0.1" };
-    let listener = TcpListener::bind((bind_ip, port)).await?;
+    let mut last_bind_err = None;
+    let mut listener_opt = None;
+    for attempt in 0..12 {
+        match TcpListener::bind((bind_ip, port)).await {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 11 => {
+                last_bind_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let listener = match listener_opt {
+        Some(l) => l,
+        None => {
+            return Err(last_bind_err
+                .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "port busy"))
+                .into())
+        }
+    };
     let bound_addr = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let lan_tracker = Arc::new(LanTracker::new());
 
     let udp_routes: Arc<DashMap<u32, (Arc<UdpSocket>, SocketAddr)>> = Arc::new(DashMap::new());
@@ -292,16 +331,20 @@ pub async fn start_mixed_inbound_backend(
     }
 
     let sd_loop = shutdown.clone();
+    let sd_notify_loop = shutdown_notify.clone();
     let tracker_loop = lan_tracker.clone();
-    tokio::spawn(async move {
+    let accept_task = tokio::spawn(async move {
         info!("Mixed HTTP/SOCKS5 inbound listening on {bound_addr} (lan_share={lan_share})");
         loop {
             if sd_loop.load(Ordering::Relaxed) {
                 break;
             }
-            let accept_res =
-                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
-            let Ok(Ok((stream, peer))) = accept_res else {
+            let accept_res = tokio::select! {
+                biased;
+                _ = sd_notify_loop.notified() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((stream, peer)) = accept_res else {
                 continue;
             };
             let _ = stream.set_nodelay(true);
@@ -324,6 +367,8 @@ pub async fn start_mixed_inbound_backend(
 
     Ok(InboundHandle {
         shutdown,
+        shutdown_notify,
+        accept_task: parking_lot::Mutex::new(Some(accept_task)),
         lan_tracker,
         bound_addr,
     })
@@ -711,4 +756,38 @@ fn rewrite_proxy_http_request(raw: &[u8]) -> Vec<u8> {
         out.truncate(out.len() - 2);
     }
     out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rapid_stop_and_rebind_same_port_succeeds() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (sess, _, _) = loca_proto::LocaSession::new(
+            0x9999,
+            loca_proto::SessionRole::Client,
+            loca_proto::ProtocolTuning::preset_tiktok_live(),
+        );
+        let router = Arc::new(Router::new(Default::default(), "127.0.0.1".into()));
+
+        for i in 0..5 {
+            let handle = start_mixed_inbound_backend(
+                port,
+                false,
+                ProxyBackend::loca_primary(sess.clone()),
+                None,
+                router.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("cycle {i} failed to bind port {port}: {e}"));
+            assert_eq!(handle.bound_addr.port(), port);
+            handle.stop_and_wait().await;
+        }
+        sess.close();
+    }
 }

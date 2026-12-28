@@ -81,7 +81,7 @@ impl Default for AdaptiveFecConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_redundancy: 0.20,
+            max_redundancy: 0.25,
             min_loss_trigger: 0.008,
             window_size: 12,
             protect_p0_proactively: true,

@@ -1,3 +1,4 @@
+pub mod debug_api;
 pub mod engine;
 pub mod inbound;
 pub mod lan_share;
@@ -7,6 +8,7 @@ pub mod subscription;
 pub mod tun;
 pub mod updater;
 
+pub use debug_api::start_client_debug_server;
 pub use engine::{
     ActiveSubscriptionSummary, AppSettings, DashboardSnapshot, LocaClientEngine, LogEntry,
     MultiPortBinding, MultiPortStatus, ProbeResult, SmartImportResult,

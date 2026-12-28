@@ -129,7 +129,7 @@ impl ProtocolTuning {
             tail_hedging: true,
             fec: AdaptiveFecConfig {
                 enabled: true,
-                max_redundancy: 0.20,
+                max_redundancy: 0.25,
                 protect_p0_proactively: true,
                 ..Default::default()
             },

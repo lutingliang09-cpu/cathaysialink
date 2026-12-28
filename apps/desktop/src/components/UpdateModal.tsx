@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Download, RefreshCw, ShieldCheck } from "lucide-react";
 import type { UpdateStatusSnapshot } from "../types";
 
@@ -14,6 +14,10 @@ interface Props {
  */
 export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInstallNow }) => {
   const [countdown, setCountdown] = useState(15);
+  const installRef = useRef(onInstallNow);
+  useEffect(() => {
+    installRef.current = onInstallNow;
+  }, [onInstallNow]);
 
   useEffect(() => {
     if (installing) return;
@@ -21,14 +25,14 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
       setCountdown((prev) => {
         if (prev <= 1) {
           window.clearInterval(timer);
-          void onInstallNow();
+          void installRef.current();
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [installing, onInstallNow]);
+  }, [installing]);
 
   const targetVer = status.latest_version ?? "新版";
 

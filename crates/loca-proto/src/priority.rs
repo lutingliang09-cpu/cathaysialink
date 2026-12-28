@@ -56,16 +56,29 @@ pub fn classify_traffic(
                 Priority::P1
             };
         }
+        if lower.contains("tiktok.com")
+            || lower.contains("tiktokv.com")
+            || lower.contains("ttwstatic.com")
+            || lower.contains("byteoversea.com")
+            || lower.contains("ibyteimg.com")
+        {
+            if stream_bytes_transferred < 16 * 1024 && payload.len() <= 1536 {
+                return Priority::P0;
+            }
+            if stream_bytes_transferred < 512 * 1024 {
+                return Priority::P1;
+            }
+        }
         if lower.contains("pull-")
             || lower.contains("cdn")
             || lower.contains("flv")
             || lower.contains("hls")
             || lower.contains("video")
         {
-            // Fast-Start Video Lane: the first 384 KB of any newly opened video/CDN stream
-            // (MP4 moov header + first 2s I-frame keyframe) gets P1 so swiping to a new
+            // Fast-Start Video Lane: the first 512 KB of any newly opened video/CDN stream
+            // (MP4 moov header + first GOP keyframe) gets P1 so swiping to a new
             // TikTok short video or live room jumps ahead of stale P2 background pre-fetches!
-            return if stream_bytes_transferred < 384 * 1024 {
+            return if stream_bytes_transferred < 512 * 1024 {
                 Priority::P1
             } else {
                 Priority::P2
@@ -203,9 +216,9 @@ mod tests {
             classify_traffic(false, 443, Some("v16m-webapp.tiktokcdn-us.com"), &[0u8; 1100], 64_000),
             Priority::P1
         );
-        // Sustained bulk video past 384KB settles into P2
+        // Sustained bulk video past 512KB settles into P2
         assert_eq!(
-            classify_traffic(false, 443, Some("pull-flv-f1.tiktokcdn.com"), &[0u8; 1100], 500_000),
+            classify_traffic(false, 443, Some("pull-flv-f1.tiktokcdn.com"), &[0u8; 1100], 600_000),
             Priority::P2
         );
     }
