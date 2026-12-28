@@ -34,7 +34,9 @@ impl StreamReorderBuffer {
     }
 
     pub fn set_fin(&mut self, final_seq: u32) {
-        self.fin_seq = Some(final_seq);
+        if self.fin_seq.is_none() {
+            self.fin_seq = Some(final_seq);
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -54,6 +56,11 @@ impl StreamReorderBuffer {
     pub fn head_stall(&self) -> Option<(u32, Duration)> {
         self.gap_started_at
             .map(|since| (self.next_seq, since.elapsed()))
+    }
+
+    #[cfg(test)]
+    pub fn force_gap_age(&mut self, age: Duration) {
+        self.gap_started_at = Instant::now().checked_sub(age);
     }
 
     /// Insert a chunk at `seq`; returns all contiguous in-order payloads ready for immediate delivery.

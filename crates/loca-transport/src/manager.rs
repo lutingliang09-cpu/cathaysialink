@@ -103,6 +103,7 @@ async fn supervise_tcp_pool(
 ) {
     let master_key = node.master_key();
     let server_addr = format!("{}:{}", node.server_host, node.tcp_port);
+    let mut last_rotate_at = Instant::now();
 
     loop {
         if shutdown.load(Ordering::Relaxed) || session.is_closed() {
@@ -133,23 +134,28 @@ async fn supervise_tcp_pool(
         let rotate_bytes = node.tuning.tcp_rotate_mb.saturating_mul(1024 * 1024);
         let rotate_secs = node.tuning.tcp_rotate_secs;
         let slow_stragglers = session.pool().slow_tcp_stragglers();
-        for c in &active_tcps {
-            let over_bytes = rotate_bytes > 0 && (c.tx_bytes + c.rx_bytes) >= rotate_bytes;
-            let over_age = rotate_secs > 0 && c.age_secs >= rotate_secs;
-            let is_slow_ecmp = slow_stragglers.contains(&c.id);
-            if (over_bytes || over_age || is_slow_ecmp) && active_tcps.len() >= 2 {
-                debug!(
-                    "Rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
-                    c.id, c.age_secs, c.srtt_ms, is_slow_ecmp
-                );
-                session.pool().mark_draining(c.id);
-                let sess_drain = session.clone();
-                let cid_drain = c.id;
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    sess_drain.kill_carrier(cid_drain);
-                });
-                break; // rotate one at a time smoothly
+        if last_rotate_at.elapsed() >= Duration::from_secs(45) && active_tcps.len() >= 2 {
+            for c in &active_tcps {
+                let over_bytes = rotate_bytes > 0
+                    && c.age_secs >= 60
+                    && (c.tx_bytes + c.rx_bytes) >= rotate_bytes;
+                let over_age = rotate_secs > 0 && c.age_secs >= rotate_secs;
+                let is_slow_ecmp = slow_stragglers.contains(&c.id);
+                if over_bytes || over_age || is_slow_ecmp {
+                    debug!(
+                        "Rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
+                        c.id, c.age_secs, c.srtt_ms, is_slow_ecmp
+                    );
+                    last_rotate_at = Instant::now();
+                    session.drain_carrier_gracefully(c.id);
+                    let sess_drain = session.clone();
+                    let cid_drain = c.id;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        sess_drain.kill_carrier(cid_drain);
+                    });
+                    break; // rotate one at a time smoothly
+                }
             }
         }
 
@@ -253,7 +259,16 @@ async fn supervise_udp_carrier(
             if let Some((start, end)) = node.tuning.udp_hop_range {
                 if needs_loss_hop || needs_periodic_hop {
                     let mut rng = rand::thread_rng();
-                    current_udp_port = rng.gen_range(start..=end);
+                    let mut next_port = rng.gen_range(start..=end);
+                    if start < end {
+                        for _ in 0..5 {
+                            if next_port != current_udp_port {
+                                break;
+                            }
+                            next_port = rng.gen_range(start..=end);
+                        }
+                    }
+                    current_udp_port = next_port;
                     info!("Port hopping TurboUDP to port {current_udp_port}");
                 }
             }
@@ -290,10 +305,10 @@ async fn supervise_udp_carrier(
 
                         // Smoothly drain old UDP carrier after new port warms up
                         for old_id in old_ids {
-                            session.pool().mark_draining(old_id);
+                            session.drain_carrier_gracefully(old_id);
                             let sess_drain = session.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                tokio::time::sleep(Duration::from_secs(3)).await;
                                 sess_drain.kill_carrier(old_id);
                             });
                         }

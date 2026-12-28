@@ -273,6 +273,7 @@ export interface DashboardSnapshot {
   multi_ports: MultiPortStatus[];
   recent_logs: LogEntry[];
   update_status: UpdateStatusSnapshot;
+  log_dir?: string;
 }
 
 export interface RouteTestResult {

@@ -4,6 +4,7 @@ pub mod congestion;
 pub mod error;
 pub mod fec;
 pub mod frame;
+pub mod logging;
 pub mod priority;
 pub mod reorder;
 pub mod scheduler;
@@ -26,6 +27,7 @@ pub use priority::{classify_traffic, Priority, PriorityQueue};
 pub use reorder::StreamReorderBuffer;
 pub use scheduler::{CarrierPool, CarrierSnapshot, SchedulerConfig};
 pub use session::{
-    LocaDatagram, LocaSession, LocaStream, SessionRole, SessionTelemetry,
+    LocaDatagram, LocaSession, LocaStream, SessionDiagnostics, SessionRole, SessionTelemetry,
+    StreamDiagSnapshot,
 };
 pub use uri::{decode_loca_uri, encode_loca_uri};

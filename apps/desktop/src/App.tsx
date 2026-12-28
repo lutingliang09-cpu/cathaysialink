@@ -5,6 +5,8 @@ import {
   Copy,
   Cpu,
   Download,
+  FileDown,
+  FolderOpen,
   Gauge,
   Globe,
   Minimize2,
@@ -1590,8 +1592,46 @@ export const App: React.FC = () => {
 
             <div className="card">
               <div className="section-head">
-                <div className="section-title">
-                  <Terminal size={15} /> 实时引擎日志 ({dash?.recent_logs.length ?? 0} 条)
+                <div>
+                  <div className="section-title">
+                    <Terminal size={15} /> 实时引擎日志 ({dash?.recent_logs.length ?? 0} 条)
+                  </div>
+                  {dash?.log_dir && (
+                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
+                      落盘目录：{dash.log_dir}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    className="btn"
+                    style={{ padding: "6px 10px", fontSize: 12 }}
+                    onClick={async () => {
+                      if (!isTauri()) return;
+                      try {
+                        await invoke<string>("open_log_dir");
+                      } catch (e) {
+                        notify(`打开日志目录失败: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    <FolderOpen size={13} /> 打开日志目录
+                  </button>
+                  <button
+                    className="btn btn-cyan"
+                    style={{ padding: "6px 10px", fontSize: 12 }}
+                    onClick={async () => {
+                      if (!isTauri()) return;
+                      try {
+                        const out = await invoke<string>("export_diagnostic_bundle");
+                        notify(`诊断包已导出: ${out}`);
+                      } catch (e) {
+                        notify(`导出诊断包失败: ${String(e)}`);
+                      }
+                    }}
+                  >
+                    <FileDown size={13} /> 导出诊断包
+                  </button>
                 </div>
               </div>
               <div className="log-box mono">

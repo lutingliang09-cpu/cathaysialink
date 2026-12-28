@@ -36,6 +36,7 @@ pub struct StealthTcpCarrier {
     writer: AsyncMutex<(Box<dyn AsyncWrite + Unpin + Send>, StealthRecordWriter)>,
     reader: AsyncMutex<(Box<dyn AsyncRead + Unpin + Send>, StealthRecordReader)>,
     closed: AtomicBool,
+    close_notify: tokio::sync::Notify,
 }
 
 impl StealthTcpCarrier {
@@ -59,6 +60,7 @@ impl StealthTcpCarrier {
             // 64 KB BufReader eliminates 2x-per-frame recv() syscalls (cuts RX syscalls by ~20x!)
             reader: AsyncMutex::new((Box::new(BufReader::with_capacity(64 * 1024, r)), rec_reader)),
             closed: AtomicBool::new(false),
+            close_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -220,11 +222,16 @@ impl Carrier for StealthTcpCarrier {
         }
         let mut g = self.reader.lock().await;
         let (ref mut r, ref mut codec) = *g;
-        codec.read_frame(r).await
+        tokio::select! {
+            biased;
+            _ = self.close_notify.notified() => Err(ProtoError::SessionClosed),
+            res = codec.read_frame(r) => res,
+        }
     }
 
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
     }
 }
 
@@ -538,6 +545,9 @@ async fn serve_fallback_http<S: AsyncRead + AsyncWrite + Unpin>(
 pub fn configure_tcp_socket(sock: &TcpStream) {
     let _ = sock.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(sock);
+    // Cap per-stripe kernel Send-Q to 512 KiB so 4 stripes still sustain 100+ Mbps at 160ms RTT
+    // while making multi-second 16MB kernel bufferbloat physically impossible!
+    let _ = sock_ref.set_send_buffer_size(512 * 1024);
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(10));
