@@ -448,9 +448,7 @@ impl AckTracker {
         rx_goodput_bps: u64,
         rx_loss_ppm: u32,
     ) -> Option<AckPayload> {
-        let dense_mode = self.intervals.len() > AckPayload::MAX_ENCODED_RANGES;
-        let min_batch = if dense_mode { 64 } else { 16 };
-        if self.largest_seq == 0 || (!force && self.pending_count < min_batch) {
+        if self.largest_seq == 0 || (!force && self.pending_count < 16) {
             return None;
         }
         if force && self.pending_count == 0 && self.intervals.is_empty() {
@@ -458,19 +456,39 @@ impl AckTracker {
         }
         self.pending_count = 0;
 
-        let ranges: Vec<(u64, u64)> = self
+        let mut ranges: Vec<(u64, u64)> = self
             .intervals
             .iter()
             .map(|(&s, &e)| (s, e))
             .collect();
-        // When `ranges.len() > 130`, `AckPayload::encode()` automatically uses Dense Bitmap mode
-        // (`8,192` exact frames in `<= 1,079` bytes, ZERO truncation for any span <= 8,192!).
-        // Only if span STILL exceeds 8,192 frames do we advance `middle_cursor` as a fallback.
-        if ranges.len() > AckPayload::MAX_ENCODED_RANGES
-            && self.largest_seq.saturating_sub(self.cumulative_seq)
-                > AckPayload::DENSE_BITMAP_MAX_BITS as u64
-        {
-            self.middle_cursor = self.middle_cursor.wrapping_add(1);
+        // Compact sparse SACK (8 oldest + 21 rotating middle + 101 newest <= 130 ranges):
+        // Keeps dual-path mirrored ACKs tiny & fast (zero 1 KB ACK uplink bloat under loss!)
+        // while `sender_ack_floor` Ping sync collapses dead closed-stream gaps in 100ms!
+        if ranges.len() > AckPayload::MAX_ENCODED_RANGES {
+            let keep_oldest = 8usize;
+            let keep_middle = 21usize;
+            let keep_newest = AckPayload::MAX_ENCODED_RANGES - keep_oldest - keep_middle;
+            let mid_start_bound = keep_oldest;
+            let mid_end_bound = ranges.len() - keep_newest;
+            let mid_len = mid_end_bound.saturating_sub(mid_start_bound);
+            let mut selected = Vec::with_capacity(AckPayload::MAX_ENCODED_RANGES);
+            selected.extend_from_slice(&ranges[..keep_oldest]);
+            if mid_len > 0 {
+                let offset = self.middle_cursor % mid_len;
+                let take = keep_middle.min(mid_len);
+                let first_end = (offset + take).min(mid_len);
+                selected.extend_from_slice(
+                    &ranges[mid_start_bound + offset..mid_start_bound + first_end],
+                );
+                if first_end - offset < take {
+                    let rem = take - (first_end - offset);
+                    selected.extend_from_slice(&ranges[mid_start_bound..mid_start_bound + rem]);
+                }
+                self.middle_cursor = (offset + take) % mid_len;
+            }
+            selected.extend_from_slice(&ranges[mid_end_bound..]);
+            selected.sort_unstable_by_key(|&(s, _)| s);
+            ranges = selected;
         }
 
         Some(AckPayload {
@@ -2160,14 +2178,14 @@ impl LocaSession {
 
         for (old_cid, len, retries, frame) in to_retransmit {
             let prio = frame.priority;
-            // Active-ACK-gated UDP retry isolation:
-            // - While TurboUDP is actively ACKing (`last_ack_at <= udp_ack_silence`), keep P1/P2
-            //   retries up to `retries <= 6` strictly on TurboUDP `hi` (0.20^7 = 0.001% chance of
-            //   touching lossy StealthTCP and triggering 3-8s kernel TCP RTO stalls!).
-            // - Under a 100% asymmetric UDP blackhole (`!is_udp_actively_acking`), escalate to
-            //   StealthTCP on the VERY FIRST ARQ timeout (`retries >= 1`) for sub-second escape!
+            // Hybrid Active-ACK-gated ARQ retry policy:
+            // - Keep 1st P1/P2 ARQ retry (`retries <= 1`) on actively-acking TurboUDP `hi`
+            // - Escalate `retries >= 2` to StealthTCP for dual-path diversity (backed by our
+            //   320ms TCP->UDP escape hedge if TCP ever hits an RTO!)
+            // - Under 100% asymmetric UDP blackhole (`!is_udp_actively_acking`), escalate to
+            //   StealthTCP on the VERY FIRST ARQ timeout (`retries >= 1`)!
             let udp_direct_target = (matches!(prio, Priority::P1 | Priority::P2)
-                && retries <= 6
+                && retries <= 1
                 && self
                     .inner
                     .pool
@@ -2663,13 +2681,12 @@ impl LocaSession {
             Duration::from_millis((udp_srtt * 1.15 + udp_jit * 2.0).clamp(120.0, 1_200.0) as u64);
         // Base FEC-span-aware thresholds (past interleaved staggered FEC horizon), dynamically
         // expanded by RFC 8985 RACK-TLP (including spurious-retransmit learning!) up to
-        // 680 pkts / 300ms so 50-100 Mbps normal jitter NEVER triggers false fast-retx storms
-        // while clean 0-jitter links stay crisp at 36 pkts / 55ms!
-        let base_reorder_ms = (udp_jit * 2.5).clamp(55.0, 180.0) as u64;
+        // 320 pkts / 220ms while keeping clean 0-jitter links crisp at 36 pkts / 55ms!
+        let base_reorder_ms = (udp_jit * 2.0).clamp(55.0, 150.0) as u64;
         let base_reorder_pkts: u64 = if udp_jit >= 60.0 { 48 } else { 36 };
         let min_udp_rtt = Duration::from_millis(self.inner.pool.udp_min_rtt_ms() as u64);
         let spurious_rtt_cutoff = (min_udp_rtt * 3) / 4;
-        let truncated_sack = ack.is_truncated();
+        let truncated_sack = ack.ranges.len() >= AckPayload::MAX_ENCODED_RANGES - 10;
         let udp_ack_silence = Duration::from_millis((udp_srtt * 3.5).clamp(800.0, 2_500.0) as u64);
         self.inner
             .peer_sack_truncated
@@ -2691,14 +2708,17 @@ impl LocaSession {
                 inf.reorder_decay_at = now;
             }
             let oldest_safe_ceiling = if truncated_sack {
-                ack.cumulative_acked_seq
-                    .saturating_add((AckPayload::DENSE_BITMAP_MAX_BITS / 2) as u64)
+                ack.ranges.get(7).map(|&(_, e)| e).unwrap_or(u64::MAX)
             } else {
                 u64::MAX
             };
             let newest_safe_floor = if truncated_sack {
-                ack.largest_acked_seq
-                    .saturating_sub((AckPayload::DENSE_BITMAP_MAX_BITS / 2) as u64 - 1)
+                ack.ranges
+                    .len()
+                    .checked_sub(101)
+                    .and_then(|idx| ack.ranges.get(idx))
+                    .map(|&(s, _)| s)
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -2714,25 +2734,19 @@ impl LocaSession {
             for seq in acked_seqs {
                 if let Some(e) = inf.remove(seq) {
                     if e.carrier_kind == CarrierKind::TurboUdp && e.udp_ordinal > 0 {
-                        let in_exact_bitmap =
+                        let in_exact_sack =
                             !truncated_sack || seq <= oldest_safe_ceiling || seq >= newest_safe_floor;
-                        // RFC 8985 RACK-TLP reordering + Spurious-Retransmit learning:
-                        // 1) Normal out-of-order arrival (`retries == 0 && ord < prev_max_acked_ord`)
-                        // 2) Spurious fast-retransmit (`retries > 0 && ACK arrived < 0.75 * min_rtt`
-                        //    after retry -> mathematically proves the ORIGINAL packet arrived via
-                        //    wire jitter!). Ratchet reorder window up immediately to break any
-                        //    false fast-retransmit loop on jittery links!
                         let is_spurious_retx = e.retries > 0
                             && now.saturating_duration_since(e.last_retx_at) < spurious_rtt_cutoff;
-                        if in_exact_bitmap
+                        if in_exact_sack
                             && (e.retries == 0 || is_spurious_retx)
                             && e.udp_ordinal < prev_max_acked_ord
                         {
-                            let extra_pkts = if is_spurious_retx { 32 } else { 0 };
-                            let extra_ms = if is_spurious_retx { 25 } else { 0 };
+                            let extra_pkts = if is_spurious_retx { 24 } else { 0 };
+                            let extra_ms = if is_spurious_retx { 20 } else { 0 };
                             let gap_pkts = (prev_max_acked_ord - e.udp_ordinal)
                                 .saturating_add(extra_pkts)
-                                .min(640);
+                                .min(300);
                             if gap_pkts > inf.observed_reorder_pkts {
                                 inf.observed_reorder_pkts = gap_pkts;
                                 inf.reorder_decay_at = now;
@@ -2742,7 +2756,7 @@ impl LocaSession {
                                     .saturating_duration_since(e.sent_at)
                                     .as_millis() as u64)
                                     .saturating_add(extra_ms)
-                                    .min(260);
+                                    .min(180);
                                 if gap_ms > inf.observed_reorder_ms {
                                     inf.observed_reorder_ms = gap_ms;
                                     inf.reorder_decay_at = now;
@@ -2764,12 +2778,12 @@ impl LocaSession {
                 }
             }
             let reorder_pkts = base_reorder_pkts
-                .max(inf.observed_reorder_pkts.saturating_add(32))
-                .min(680);
+                .max(inf.observed_reorder_pkts.saturating_add(24))
+                .min(320);
             let reorder_time_thresh = Duration::from_millis(
                 base_reorder_ms
-                    .max(inf.observed_reorder_ms.saturating_add(45))
-                    .min(300),
+                    .max(inf.observed_reorder_ms.saturating_add(35))
+                    .min(220),
             );
 
             // True RTT-immune QUIC RFC 9002 / RACK-TLP fast retransmit:
@@ -2858,11 +2872,11 @@ impl LocaSession {
 
         for (old_cid, len, retries, frame) in fast_retransmit {
             let prio = frame.priority;
-            // Active-ACK-gated UDP retry isolation: while TurboUDP is actively ACKing, keep P1/P2
-            // fast-retries (`retries <= 6`) strictly on TurboUDP `hi` so 99.99% of gaps heal in
-            // 1 RTT without EVER dumping frames onto lossy StealthTCP!
+            // Hybrid Active-ACK-gated fast-retransmit policy:
+            // Keep first 2 fast-retries (`retries <= 2`) on actively-acking TurboUDP `hi`, then
+            // escalate `retries >= 3` to StealthTCP (backed by our 320ms TCP->UDP escape hedge)!
             let udp_direct_target = (matches!(prio, Priority::P1 | Priority::P2)
-                && retries <= 6
+                && retries <= 2
                 && self
                     .inner
                     .pool
@@ -5542,7 +5556,7 @@ mod tests {
         assert_eq!(f_tcp.frame_seq, 8801);
 
         // 2. Now prove TurboUDP is actively ACKing outbound data (`record_ack`):
-        //    even at `retries == 3`, a P2 ARQ retry MUST stay strictly on TurboUdp `hi`!
+        //    the 1st P2 ARQ retry (`retries == 0 -> 1`) MUST stay strictly on TurboUdp `hi`!
         session.pool().record_ack(291, 1200, 0);
         assert!(
             session
@@ -5569,7 +5583,7 @@ mod tests {
                     sent_at: old_ts,
                     last_retx_at: old_ts,
                     hedged: false,
-                    retries: 3,
+                    retries: 0,
                 },
             );
         }

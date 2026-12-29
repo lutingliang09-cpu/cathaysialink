@@ -1,6 +1,6 @@
 [package]
 name = "cathaysialink"
-version = "2.2.9"
+version = "2.2.10"
 edition = "2021"
 description = "CathaysiaLink (CYL) — Cross-border MCN multi-country high-throughput proxy desktop client"
 

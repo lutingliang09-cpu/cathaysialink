@@ -285,9 +285,8 @@ impl DelayBoundedBrutal {
             } else if unrec_loss >= 0.45 {
                 0.92
             } else if queue_delay_ms <= 35.0 && unrec_loss < 0.35 {
-                // Fast BBR ProbeBW ramp when physical link has ZERO bufferbloat so throughput
-                // snaps straight back to full pipe capacity in 1-2s after any dip or wave!
-                1.55
+                // Smooth uncongested BBR ProbeBW ramp without overshooting into router tail-drop
+                1.40
             } else {
                 1.25
             };

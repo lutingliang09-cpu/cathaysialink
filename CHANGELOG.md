@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.10] - 2026-12-30
+
+### Fixed
+- **Hybrid Sparse-SACK + Active-ACK Diversity Consolidation (Best of `v2.2.7` + `v2.2.9`)**:
+  - Live A/B regression data proved that `v2.2.8`/`v2.2.9`'s 1,079-byte mirrored Dense Bitmap ACKs + `retries <= 6` pure-UDP lock increased uplink ACK drop probability and removed dual-path TCP/UDP diversity, regressing `v2.2.7`'s `0/0/0` failovers and `13s` Nezha pulse-storm stall.
+  - Restored `v2.2.7`'s compact 130-range rotating sparse SACK (`min_batch = 16`, tiny mirrored ACKs) and hybrid retry diversity (`retries <= 1` ARQ / `retries <= 2` fast-retx on actively-acking `TurboUdp` `hi`, escalating persistent drops to `StealthTcp` backed by the `320 ms` TCP→UDP escape hedge), while **retaining** all proven `v2.2.8`/`v2.2.9` wins: `O(log R)` binary-search `acks_seq()`, RFC 8985 spurious-retransmit RACK-TLP learning, `P2` retransmission EDT virtual-clock accounting, `hi`-full no-rescue-loop guard, single-count CC loss (`retries == 1`), `1,024`-frame FEC decoder history, and smooth `1.40x` uncongested ProbeBW.
+
+---
+
 ## [2.2.9] - 2026-12-30
 
 ### Fixed
