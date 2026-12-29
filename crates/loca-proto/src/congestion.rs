@@ -29,9 +29,9 @@ impl Default for CongestionConfig {
     fn default() -> Self {
         Self {
             target_bps: 12_500_000, // 100 Mbps default ceiling
-            max_brutal_multiplier: 1.55,
-            queue_delay_threshold_ms: 65,
-            qos_loss_threshold: 0.55,
+            max_brutal_multiplier: 1.90,
+            queue_delay_threshold_ms: 85,
+            qos_loss_threshold: 0.65,
             qos_trigger_ms: 1500,
         }
     }
@@ -125,6 +125,39 @@ impl DelayBoundedBrutal {
     pub fn on_loss(&mut self, lost_bytes: u64, now: Instant) {
         self.samples.push_back((now, 0, lost_bytes, 0));
         self.prune_samples(now);
+        self.recompute(now);
+    }
+
+    /// Fold receiver-measured goodput (from AckPayload/PongPayload) into `max_delivery_bps`
+    /// so delayed or coalesced ACKs never artificially under-report delivered link bandwidth.
+    pub fn on_rx_feedback(&mut self, rx_goodput_bps: u64, now: Instant) {
+        if rx_goodput_bps < 128_000 {
+            return;
+        }
+        let capped = rx_goodput_bps.min(self.cfg.target_bps * 2);
+        if !self.delivery_measured {
+            self.delivery_measured = true;
+            self.delivery_rate_bps = capped;
+            self.max_delivery_bps = capped;
+            self.max_delivery_updated_at = now;
+        } else {
+            self.delivery_rate_bps =
+                ((self.delivery_rate_bps as f64 * 0.60) + (capped as f64 * 0.40)) as u64;
+            if capped > self.max_delivery_bps {
+                self.max_delivery_bps = capped;
+                self.max_delivery_updated_at = now;
+            }
+        }
+        self.recompute(now);
+    }
+
+    /// Clear stale loss/throttle history when a carrier cleanly exits cooldown after proving
+    /// live RTT via Pong, preventing immediate re-entry into spurious failover oscillation.
+    pub fn clear_stale_throttle(&mut self, now: Instant) {
+        self.throttled_since = None;
+        self.samples.retain(|&(ts, a, _, f)| {
+            (a > 0 || f > 0) && now.saturating_duration_since(ts) < Duration::from_secs(2)
+        });
         self.recompute(now);
     }
 
@@ -226,31 +259,31 @@ impl DelayBoundedBrutal {
             1.0
         };
 
-        let desired = if unrec_loss >= 0.35 && (acked + fec) >= 128 * 1024 {
-            // Real link overshoot / heavy throttling detected: step pacing down below ceiling
-            let anchor = (self.max_delivery_bps as f64 * 0.85).clamp(200_000.0, target);
+        let desired = if unrec_loss >= 0.45 && (acked + fec) >= 128 * 1024 {
+            // Severe ISP policer cliff detected: back off near measured delivery ceiling
+            let anchor = (self.max_delivery_bps as f64 * 0.90).clamp(250_000.0, target);
             anchor * delay_gain
         } else {
-            let comp = (1.0 / (1.0 - raw_loss.min(0.35))).min(self.cfg.max_brutal_multiplier);
-            // If we have substantial real traffic and mild congestion (queue delay > 30ms or loss > 8%),
-            // cap probe smoothly near measured delivery rate * 1.25 so we ride the physical ceiling smoothly!
-            let effective_base = if (acked + fec) >= 512 * 1024
-                && (unrec_loss > 0.08 || queue_delay_ms > 35.0)
-            {
+            // Zero-stall Brutal loss compensation up to 45% wire loss (capped by max_brutal_multiplier).
+            // CRITICAL: Only clamp to BBR `max_delivery_bps` when TRUE queuing delay (`queue_delay_ms > 55ms`)
+            // proves bufferbloat — NEVER clamp on pure random evening-peak packet loss, which would
+            // otherwise cause a throughput death spiral under 15–25% random loss!
+            let comp = (1.0 / (1.0 - raw_loss.min(0.45))).min(self.cfg.max_brutal_multiplier);
+            let effective_base = if (acked + fec) >= 512 * 1024 && queue_delay_ms > 55.0 {
                 (self.max_delivery_bps as f64 * 1.18)
-                    .clamp((target * 0.15).max(1_500_000.0), target)
+                    .clamp((target * 0.18).max(2_000_000.0), target)
             } else {
                 target
             };
             (effective_base * comp * delay_gain)
-                .clamp(200_000.0, target * self.cfg.max_brutal_multiplier)
+                .clamp(250_000.0, target * self.cfg.max_brutal_multiplier)
         };
         self.pacing_rate_bps = desired as u64;
 
-        // Compute BDP-aligned cwnd with tight 1.3x pacing headroom (hard-capped at 3.5 MB)
+        // Compute BDP-aligned cwnd with 1.5x pacing headroom (hard-capped at 8 MB for high-RTT 4K + FEC)
         let rtt_secs = (self.srtt_ms / 1000.0).clamp(0.01, 2.0);
-        self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.30) as u64)
-            .clamp(64 * 1024, 3_500_000);
+        self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.50) as u64)
+            .clamp(96 * 1024, 8_000_000);
 
         // Track sustained QoS throttling cliff
         let total = acked + lost + fec;
@@ -323,8 +356,8 @@ impl DelayBoundedBrutal {
             self.max_delivery_updated_at = Instant::now();
             self.pacing_rate_bps = clamped.clamp(250_000, self.cfg.target_bps);
             let rtt_secs = (self.srtt_ms / 1000.0).clamp(0.01, 2.0);
-            self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.30) as u64)
-                .clamp(64 * 1024, 3_500_000);
+            self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.50) as u64)
+                .clamp(96 * 1024, 8_000_000);
         }
     }
 }
@@ -432,5 +465,34 @@ mod tests {
             rate >= 3_500_000,
             "pacing must stay healthy without collapsing; got {rate}"
         );
+    }
+
+    #[test]
+    fn maintains_full_rate_under_20_percent_random_loss_with_high_traffic() {
+        let mut cc = DelayBoundedBrutal::new(CongestionConfig {
+            target_bps: 15_000_000, // 120 Mbps
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        cc.on_rtt_sample(Duration::from_millis(170));
+        // Send > 1.5 MB across 1.5s with 20% random loss and stable RTT (no bufferbloat)
+        for i in 0..150 {
+            let t = t0 + Duration::from_millis(i * 10);
+            if i % 5 == 0 {
+                cc.on_loss(12_000, t);
+            } else {
+                cc.on_ack(12_000, 0, t);
+            }
+            if i % 10 == 0 {
+                cc.on_rtt_sample(Duration::from_millis(185)); // +15ms normal jitter, no bloat
+            }
+        }
+        // Must compensate 20% random loss (pacing >= target * 1.20) instead of death-spiraling!
+        assert!(
+            cc.pacing_rate_bps() >= 18_000_000,
+            "random 20% loss must compensate rather than collapse; got {}",
+            cc.pacing_rate_bps()
+        );
+        assert_eq!(cc.qos_status(t0 + Duration::from_millis(1600)), QosStatus::Healthy);
     }
 }

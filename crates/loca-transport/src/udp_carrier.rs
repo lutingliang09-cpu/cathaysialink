@@ -86,7 +86,7 @@ impl Controller for QuinnBrutalController {
     }
 
     fn window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 16, 4 * 1024 * 1024)
+        self.inner.cwnd_bytes().clamp(self.mtu * 24, 8 * 1024 * 1024)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -94,7 +94,7 @@ impl Controller for QuinnBrutalController {
     }
 
     fn initial_window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 24, 512 * 1024)
+        self.inner.cwnd_bytes().clamp(self.mtu * 32, 1024 * 1024)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -116,10 +116,10 @@ fn build_transport_config(cc_cfg: CongestionConfig, obfs_enabled: bool) -> Arc<T
     let mut mtu_disc = MtuDiscoveryConfig::default();
     mtu_disc.upper_bound(upper_mtu);
     transport.mtu_discovery_config(Some(mtu_disc));
-    // Tight 256 KB datagram send buffer so `send_datagram_wait` applies smooth pacing backpressure
-    // instead of buffering multi-MB bursts and silently dropping packets!
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(256 * 1024);
+    // 1 MB datagram send buffer pairs with LocaSession's smooth token-bucket pacer so
+    // high-RTT (200-350ms) 4K + 35% interleaved FEC never hits artificial inner-queue drops!
+    transport.datagram_receive_buffer_size(Some(6 * 1024 * 1024));
+    transport.datagram_send_buffer_size(1024 * 1024);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(64));
     transport.max_concurrent_uni_streams(VarInt::from_u32(64));
     Arc::new(transport)

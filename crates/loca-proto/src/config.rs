@@ -139,8 +139,8 @@ impl Default for ProtocolTuning {
         Self {
             engine_mode: EngineMode::TikTokLivePriority,
             tcp_stripe_count: 4,
-            tcp_rotate_mb: 150,
-            tcp_rotate_secs: 480,
+            tcp_rotate_mb: 500,
+            tcp_rotate_secs: 900,
             anytls_padding: true,
             tail_hedging: true,
             udp_hop_range: None,
@@ -170,7 +170,7 @@ impl ProtocolTuning {
             tail_hedging: true,
             fec: AdaptiveFecConfig {
                 enabled: true,
-                max_redundancy: 0.25,
+                max_redundancy: 0.35,
                 protect_p0_proactively: true,
                 ..Default::default()
             },

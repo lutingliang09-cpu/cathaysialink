@@ -252,7 +252,7 @@ impl LocaClientEngine {
         engine.log(
             "INFO",
             format!(
-                "CathaysiaLink v{app_version} (CYL) 混合引擎初始化完成 (CYL-Proto v1.3 + VLESS/Hy2 故障热备 + 多国并发)"
+                "CathaysiaLink v{app_version} (CYL) 混合引擎初始化完成 (CYL-Proto v2 + VLESS/Hy2 故障热备 + 多国并发)"
             ),
         );
         engine

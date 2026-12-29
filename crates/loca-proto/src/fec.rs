@@ -81,9 +81,9 @@ impl Default for AdaptiveFecConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_redundancy: 0.25,
-            min_loss_trigger: 0.008,
-            window_size: 12,
+            max_redundancy: 0.35,
+            min_loss_trigger: 0.005,
+            window_size: 20,
             protect_p0_proactively: true,
         }
     }
@@ -138,21 +138,40 @@ fn pack_source_bytes(frame: &Frame) -> Result<Vec<u8>> {
     Ok(padded)
 }
 
-/// Sender-side adaptive sliding-window GF(2^8) Cauchy FEC encoder.
+/// Number of interleaved coding lanes (stride-2 interleaving splits a 6-packet consecutive
+/// ISP tail-drop burst into 3 erasures per lane so Cauchy GF(2^8) solves all 6 in 0 extra RTT!).
+const FEC_INTERLEAVE_LANES: usize = 2;
+/// Stagger delay (in source frames) before emitting a generated repair packet so repair packets
+/// physically cross ISP routers AFTER the source micro-burst instead of dying in the same drop!
+const FEC_REPAIR_STAGGER_FRAMES: usize = 3;
+
+/// Sender-side adaptive 2-lane interleaved sliding-window GF(2^8) Cauchy FEC encoder
+/// with burst-resistant temporal staggering.
 pub struct SlidingWindowFecEncoder {
     cfg: AdaptiveFecConfig,
-    window: VecDeque<(u64, Vec<u8>)>,
-    credit: f32,
+    lanes: [VecDeque<(u64, Vec<u8>)>; FEC_INTERLEAVE_LANES],
+    credits: [f32; FEC_INTERLEAVE_LANES],
+    /// Repairs delayed by `FEC_REPAIR_STAGGER_FRAMES` source ticks (or flushed after 4ms idle).
+    stagger_queue: VecDeque<(u64, std::time::Instant, Frame)>,
+    frame_counter: u64,
+    last_seq: u64,
     seed_counter: u8,
     pub repair_frames_emitted: u64,
 }
 
 impl SlidingWindowFecEncoder {
     pub fn new(cfg: AdaptiveFecConfig) -> Self {
+        let per_lane = (cfg.window_size / FEC_INTERLEAVE_LANES).max(4);
         Self {
-            window: VecDeque::with_capacity(cfg.window_size + 2),
+            lanes: [
+                VecDeque::with_capacity(per_lane + 2),
+                VecDeque::with_capacity(per_lane + 2),
+            ],
+            credits: [0.0; FEC_INTERLEAVE_LANES],
+            stagger_queue: VecDeque::with_capacity(16),
+            frame_counter: 0,
+            last_seq: 0,
             cfg,
-            credit: 0.0,
             seed_counter: 1,
             repair_frames_emitted: 0,
         }
@@ -164,20 +183,42 @@ impl SlidingWindowFecEncoder {
 
     pub fn set_config(&mut self, cfg: AdaptiveFecConfig) {
         self.cfg = cfg;
-        while self.window.len() > self.cfg.window_size {
-            self.window.pop_front();
+        let per_lane = (self.cfg.window_size / FEC_INTERLEAVE_LANES).max(4);
+        for lane in &mut self.lanes {
+            while lane.len() > per_lane {
+                lane.pop_front();
+            }
         }
     }
 
     /// Compute current adaptive redundancy ratio (0.0 ..= max_redundancy).
+    /// Zero-stall profile: zero overhead on clean links (`< min_loss_trigger`), ramps smoothly
+    /// via `loss * 1.65 + 0.04` up to `max_redundancy` (35%) to absorb multi-packet evening bursts!
     pub fn current_redundancy(&self, measured_loss: f32) -> f32 {
         if !self.cfg.enabled || measured_loss < self.cfg.min_loss_trigger {
             return 0.0;
         }
-        (measured_loss * 1.35).clamp(0.0, self.cfg.max_redundancy)
+        (measured_loss * 1.65 + 0.04).clamp(0.0, self.cfg.max_redundancy)
     }
 
-    /// Feed a newly transmitted source frame; returns 0 or more `FecRepair` frames to send immediately.
+    /// Flush any temporally staggered repair frames whose idle age exceeded `max_age`
+    /// (ensures tail frames of short TikTok API responses or video chunks never wait indefinitely).
+    pub fn flush_staggered_repairs(&mut self, max_age: std::time::Duration) -> Vec<Frame> {
+        let now = std::time::Instant::now();
+        let mut ready = Vec::new();
+        while let Some(&(_, created_at, _)) = self.stagger_queue.front() {
+            if now.saturating_duration_since(created_at) >= max_age {
+                if let Some((_, _, f)) = self.stagger_queue.pop_front() {
+                    ready.push(f);
+                }
+            } else {
+                break;
+            }
+        }
+        ready
+    }
+
+    /// Feed a newly transmitted source frame; returns 0 or more ready `FecRepair` frames to send.
     pub fn on_source_frame(
         &mut self,
         source_frame: &Frame,
@@ -189,54 +230,89 @@ impl SlidingWindowFecEncoder {
         }
         // Only feed monotonically advancing fresh frames into the sliding FEC window
         // (rescued/retransmitted frames with older seqs are already protected separately).
-        if let Some(&(last_s, _)) = self.window.back() {
-            if source_frame.frame_seq <= last_s {
-                return Ok(Vec::new());
-            }
+        if source_frame.frame_seq <= self.last_seq {
+            return Ok(Vec::new());
         }
+        self.last_seq = source_frame.frame_seq;
         let padded = pack_source_bytes(source_frame)?;
 
-        self.window.push_back((source_frame.frame_seq, padded));
-        // Keep window within 64-seq bitmask span and configured `window_size`
+        let lane_idx = (self.frame_counter as usize) % FEC_INTERLEAVE_LANES;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
+        let per_lane = (self.cfg.window_size / FEC_INTERLEAVE_LANES).max(4);
         let newest = source_frame.frame_seq;
-        while self.window.len() > self.cfg.window_size
-            || self
-                .window
+        let lane = &mut self.lanes[lane_idx];
+        lane.push_back((source_frame.frame_seq, padded));
+        // Keep each lane within 64-seq bitmask span and per-lane capacity
+        while lane.len() > per_lane
+            || lane
                 .front()
                 .map(|&(s, _)| newest.saturating_sub(s) >= 64)
                 .unwrap_or(false)
         {
-            self.window.pop_front();
+            lane.pop_front();
+        }
+
+        // First pop any staggered repair packets whose stagger delay has elapsed
+        let mut out = Vec::new();
+        while let Some(&(release_at, _, _)) = self.stagger_queue.front() {
+            if self.frame_counter >= release_at {
+                if let Some((_, _, f)) = self.stagger_queue.pop_front() {
+                    out.push(f);
+                }
+            } else {
+                break;
+            }
         }
 
         let redundancy = self.current_redundancy(measured_loss);
         if redundancy <= 0.0 {
-            self.credit = 0.0;
-            return Ok(Vec::new());
+            self.credits[lane_idx] = 0.0;
+            return Ok(out);
         }
 
-        self.credit += redundancy;
-        // Proactive single repair boost for P0 control/API frames under active loss
+        self.credits[lane_idx] += redundancy;
+        // Proactive single repair boost for P0/P1 interactive frames under active loss
         if self.cfg.protect_p0_proactively
-            && source_frame.priority == Priority::P0
-            && measured_loss >= 0.02
-            && self.credit < 1.0
+            && matches!(source_frame.priority, Priority::P0 | Priority::P1)
+            && measured_loss >= 0.015
+            && self.credits[lane_idx] < 1.0
         {
-            self.credit += (redundancy * 1.5).min(0.5);
+            self.credits[lane_idx] += (redundancy * 1.5).min(0.55);
         }
 
-        let mut repairs = Vec::new();
-        while self.credit >= 1.0 && !self.window.is_empty() {
-            self.credit -= 1.0;
-            let repair_frame =
-                self.emit_repair(source_frame.session_id, source_frame.priority, next_repair_seq())?;
-            repairs.push(repair_frame);
-            if repairs.len() >= 2 {
-                // Burst safety cap
+        let mut emitted = 0usize;
+        while self.credits[lane_idx] >= 1.0 && !self.lanes[lane_idx].is_empty() {
+            self.credits[lane_idx] -= 1.0;
+            let repair_frame = self.emit_repair_from_lane(
+                lane_idx,
+                source_frame.session_id,
+                source_frame.priority,
+                next_repair_seq(),
+            )?;
+            if source_frame.priority == Priority::P0 {
+                // P0 control repairs go immediately (zero extra latency for interactive signaling)
+                out.push(repair_frame);
+            } else {
+                // Stagger P1/P2 repair packets by FEC_REPAIR_STAGGER_FRAMES so they cross routers
+                // outside the same tail-drop micro-burst as their source frames!
+                self.stagger_queue.push_back((
+                    self.frame_counter.wrapping_add(FEC_REPAIR_STAGGER_FRAMES as u64),
+                    std::time::Instant::now(),
+                    repair_frame,
+                ));
+                while self.stagger_queue.len() > 24 {
+                    if let Some((_, _, f)) = self.stagger_queue.pop_front() {
+                        out.push(f);
+                    }
+                }
+            }
+            emitted += 1;
+            if emitted >= 2 {
                 break;
             }
         }
-        Ok(repairs)
+        Ok(out)
     }
 
     /// Force-emit `count` distinct repair symbols covering the current sliding window (used for P0 flush / tests).
@@ -247,24 +323,48 @@ impl SlidingWindowFecEncoder {
         count: usize,
         next_repair_seq: &mut impl FnMut() -> u64,
     ) -> Result<Vec<Frame>> {
-        if self.window.is_empty() {
+        let mut combined: Vec<(u64, Vec<u8>)> = Vec::new();
+        for lane in &self.lanes {
+            for (s, data) in lane {
+                combined.push((*s, data.clone()));
+            }
+        }
+        if combined.is_empty() {
             return Ok(Vec::new());
         }
+        combined.sort_unstable_by_key(|(s, _)| *s);
+        let newest = combined.last().unwrap().0;
+        combined.retain(|(s, _)| newest.saturating_sub(*s) < 64);
+        let refs: Vec<(u64, &[u8])> = combined.iter().map(|(s, d)| (*s, d.as_slice())).collect();
+
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            out.push(self.emit_repair(session_id, priority, next_repair_seq())?);
+            out.push(self.emit_repair_from_slice(&refs, session_id, priority, next_repair_seq())?);
         }
         Ok(out)
     }
 
-    fn emit_repair(
+    fn emit_repair_from_lane(
         &mut self,
+        lane_idx: usize,
         session_id: u64,
         priority: Priority,
         repair_frame_seq: u64,
     ) -> Result<Frame> {
-        let base_seq = self.window.iter().map(|(s, _)| *s).min().unwrap();
-        let max_len = self.window.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+        let items: Vec<(u64, Vec<u8>)> = self.lanes[lane_idx].iter().cloned().collect();
+        let refs: Vec<(u64, &[u8])> = items.iter().map(|(s, d)| (*s, d.as_slice())).collect();
+        self.emit_repair_from_slice(&refs, session_id, priority, repair_frame_seq)
+    }
+
+    fn emit_repair_from_slice(
+        &mut self,
+        items: &[(u64, &[u8])],
+        session_id: u64,
+        priority: Priority,
+        repair_frame_seq: u64,
+    ) -> Result<Frame> {
+        let base_seq = items.iter().map(|(s, _)| *s).min().unwrap();
+        let max_len = items.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
 
         let seed = self.seed_counter;
         self.seed_counter = self.seed_counter.wrapping_add(1);
@@ -274,7 +374,7 @@ impl SlidingWindowFecEncoder {
 
         let mut member_mask = 0u64;
         let mut acc = vec![0u8; max_len];
-        for (seq, data) in &self.window {
+        for (seq, data) in items {
             let offset = seq.saturating_sub(base_seq) as usize;
             if offset >= 64 {
                 continue;
@@ -449,7 +549,8 @@ impl SlidingWindowFecDecoder {
                 continue;
             }
 
-            // General multi-erasure GF(2^8) Gaussian elimination for 2..=12 simultaneous burst losses.
+            // General multi-erasure GF(2^8) Gaussian elimination for 2..=16 simultaneous burst losses
+            // (handles interleaved 2-lane bursts of 6..=12 consecutive packets in 0 extra RTT!).
             let mut unknown_set: BTreeMap<u64, usize> = BTreeMap::new();
             for rep in &self.repairs {
                 for (_, seq) in rep.member_offsets() {
@@ -460,7 +561,7 @@ impl SlidingWindowFecDecoder {
                 }
             }
             let num_unknowns = unknown_set.len();
-            if num_unknowns >= 2 && num_unknowns <= 12 && self.repairs.len() >= num_unknowns {
+            if num_unknowns >= 2 && num_unknowns <= 16 && self.repairs.len() >= num_unknowns {
                 let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(self.repairs.len());
                 let mut max_rhs_len = 0usize;
                 for rep in &self.repairs {
@@ -675,5 +776,66 @@ mod tests {
         assert_eq!(recovered[1], sources[3]);
         assert_eq!(recovered[2], sources[4]);
         assert_eq!(dec.frames_recovered, 3);
+    }
+
+    #[test]
+    fn interleaved_staggered_fec_recovers_6_packet_consecutive_burst_loss() {
+        let mut enc = SlidingWindowFecEncoder::new(AdaptiveFecConfig {
+            enabled: true,
+            max_redundancy: 0.35,
+            min_loss_trigger: 0.005,
+            window_size: 20,
+            protect_p0_proactively: true,
+        });
+        let mut dec = SlidingWindowFecDecoder::new(128);
+        let mut repair_seq = 90_000;
+
+        let sources: Vec<Frame> = (1..=24)
+            .map(|seq| {
+                let data: Vec<u8> = (0..180).map(|i| ((i * 7 + seq as usize * 13) & 0xFF) as u8).collect();
+                Frame::new(
+                    FrameType::StreamData,
+                    Priority::P2,
+                    99,
+                    7,
+                    seq,
+                    seq as u32,
+                    Bytes::from(data),
+                )
+            })
+            .collect();
+
+        // Feed all 24 frames at 20% measured loss -> generates stride-2 interleaved staggered repairs
+        let mut all_repairs = Vec::new();
+        for f in &sources {
+            let reps = enc
+                .on_source_frame(f, 0.20, &mut || {
+                    repair_seq += 1;
+                    repair_seq
+                })
+                .unwrap();
+            all_repairs.extend(reps);
+        }
+        all_repairs.extend(enc.flush_staggered_repairs(std::time::Duration::ZERO));
+        assert!(all_repairs.len() >= 6, "expected >=6 interleaved repairs, got {}", all_repairs.len());
+
+        // Drop a brutal 6-packet consecutive ISP tail-drop burst: seq 8..=13!
+        let mut recovered = Vec::new();
+        for f in &sources {
+            if (8..=13).contains(&f.frame_seq) {
+                continue;
+            }
+            recovered.extend(dec.on_source_frame(f).unwrap());
+        }
+        for r in &all_repairs {
+            recovered.extend(dec.on_repair_frame(r).unwrap());
+        }
+        recovered.sort_by_key(|f| f.frame_seq);
+        let recovered_seqs: Vec<u64> = recovered.iter().map(|f| f.frame_seq).collect();
+        assert_eq!(
+            recovered_seqs,
+            vec![8, 9, 10, 11, 12, 13],
+            "interleaved FEC must recover entire 6-packet consecutive burst"
+        );
     }
 }

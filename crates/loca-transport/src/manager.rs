@@ -134,6 +134,7 @@ async fn supervise_tcp_pool(
     let master_key = node.master_key();
     let server_addr = format!("{}:{}", node.server_host, node.tcp_port);
     let mut last_rotate_at = Instant::now();
+    let mut prev_stragglers: Vec<u32> = Vec::new();
 
     loop {
         if shutdown.load(Ordering::Relaxed) || session.is_closed() {
@@ -165,13 +166,21 @@ async fn supervise_tcp_pool(
         let rotate_bytes = node.tuning.tcp_rotate_mb.saturating_mul(1024 * 1024);
         let rotate_secs = node.tuning.tcp_rotate_secs;
         let slow_stragglers = session.pool().slow_tcp_stragglers();
-        if last_rotate_at.elapsed() >= Duration::from_secs(45) && active_tcps.len() >= 2 {
+        // Require a stripe to be a slow ECMP straggler on 2 consecutive checks before rotating,
+        // and space rotations >= 120s apart so 4K playback never suffers frequent slow-start churn.
+        let persistent_stragglers: Vec<u32> = slow_stragglers
+            .iter()
+            .copied()
+            .filter(|id| prev_stragglers.contains(id))
+            .collect();
+        prev_stragglers = slow_stragglers;
+        if last_rotate_at.elapsed() >= Duration::from_secs(120) && active_tcps.len() >= 2 {
             for c in &active_tcps {
                 let over_bytes = rotate_bytes > 0
-                    && c.age_secs >= 60
+                    && c.age_secs >= 120
                     && (c.tx_bytes + c.rx_bytes) >= rotate_bytes;
                 let over_age = rotate_secs > 0 && c.age_secs >= rotate_secs;
-                let is_slow_ecmp = slow_stragglers.contains(&c.id);
+                let is_slow_ecmp = persistent_stragglers.contains(&c.id);
                 if over_bytes || over_age || is_slow_ecmp {
                     debug!(
                         "Make-Before-Break rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
