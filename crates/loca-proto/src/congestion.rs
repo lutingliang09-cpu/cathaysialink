@@ -310,9 +310,15 @@ impl DelayBoundedBrutal {
 
     pub fn qos_status(&self, now: Instant) -> QosStatus {
         if let Some(since) = self.throttled_since {
-            if now.saturating_duration_since(since)
-                >= Duration::from_millis(self.cfg.qos_trigger_ms)
-            {
+            // Scale throttling trigger window dynamically with live SRTT (`max(cfg, 1.8 * srtt)`
+            // capped at 3.5s) so sudden 150ms -> 1,750ms Nezha pulse-wave RTT jumps NEVER falsely
+            // trip `Throttled` before the first delayed ACKs return, while normal 150ms blackholes
+            // still fail over in `qos_trigger_ms` (1.5s)!
+            let eff_trigger_ms = self
+                .cfg
+                .qos_trigger_ms
+                .max(((self.srtt_ms * 1.8) as u64).min(3_500));
+            if now.saturating_duration_since(since) >= Duration::from_millis(eff_trigger_ms) {
                 return QosStatus::Throttled;
             }
         }
@@ -511,5 +517,31 @@ mod tests {
             cc.pacing_rate_bps()
         );
         assert_eq!(cc.qos_status(t0 + Duration::from_millis(1600)), QosStatus::Healthy);
+    }
+
+    #[test]
+    fn dynamic_qos_trigger_survives_1700ms_pulse_wave_without_false_throttle() {
+        let mut cc = DelayBoundedBrutal::new(CongestionConfig::default());
+        let t0 = Instant::now();
+        cc.on_rtt_sample(Duration::from_millis(160));
+        // Sudden Nezha wave: RTT jumps to 1,700ms -> SRTT climbs past 1,200ms
+        for _ in 0..16 {
+            cc.on_rtt_sample(Duration::from_millis(1_700));
+        }
+        for i in 0..20 {
+            cc.on_loss(1200, t0 + Duration::from_millis(i * 10));
+        }
+        // At 1.6s (earlier than 1.8 * srtt), a 1.7s wave's first ACKs are still in flight -> MUST NOT falsely trip Throttled!
+        assert_ne!(
+            cc.qos_status(t0 + Duration::from_millis(1_600)),
+            QosStatus::Throttled,
+            "dynamic SRTT-scaled qos_trigger must protect 1.7s Nezha pulse waves from premature failover"
+        );
+        // If total blackhole persists past 3.6s, MUST still trip Throttled cleanly!
+        assert_eq!(
+            cc.qos_status(t0 + Duration::from_millis(3_600)),
+            QosStatus::Throttled,
+            "sustained blackhole past 3.5s must still fail over cleanly"
+        );
     }
 }

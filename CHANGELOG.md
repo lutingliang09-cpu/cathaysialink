@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.4] - 2026-12-29
+
+### Fixed
+- **Eliminated 10–20% Loss ACK-Truncation / UDP-Lockout Feedback Collapse**:
+  - Live `tc -s qdisc` + per-second diagnostics proved `netem` dropped only `8.9%`, yet `best_ack_carrier()` banished ACKs onto `700–1,700 ms` StealthTCP stripes, `AckTracker` evicted oldest intervals past `512` (permanently pinning `gaps=512`), false ARQ inflated `UDP loss` to `88.6%`, and an un-gated `unrec_loss >= 0.60` kill switch in `scheduler.rs::is_udp_blocked` froze `TurboUdp` (`inflight_udp = 0`) in a 2-second sawtooth!
+  - Upgraded `best_ack_carrier()` + `flush_ack()` to **dual-path ACK delivery**: always returns ACKs over the lowest-RTT alive carrier (`TurboUdp` at `~160 ms`) AND mirrors gap-bearing ACKs onto the opposite-kind carrier (`min(RTT_UDP, RTT_TCP)` immunity against both UDP loss and UDP blackholes).
+  - Raised `AckTracker.intervals` cap from `512` to `4,096` (~64 KB RAM), sped up rotating middle SACK sweeps (`8 oldest + 21 rotating middle + 101 newest` flushed every `20 ms` while truncated), and added truncated-SACK middle-band ARQ margin so oldest gaps heal first without false middle-band timeouts.
+  - Removed the un-gated `unrec_loss >= 0.60` / `< 0.50` kill switches in `scheduler.rs` (P2 UDP gating now obeys goodput-gated `CarrierHealth::Throttled` cleanly) and kept P2 retries (`retries <= 3`) on live `TurboUdp` instead of bloating `StealthTcp` stripes to `1,700 ms`.
+- **Nezha 1.7s Pulse-Storm SRTT-Scaled `qos_trigger_ms` & QUIC `min_mtu = 1340` Protection**:
+  - Scaled `DelayBoundedBrutal::qos_status` trigger window dynamically with live SRTT (`max(1.5s, 1.8 * srtt)` up to `3.5s`) and used `max(transport_rtt, cc_srtt)` in `udp_srtt_and_jitter_ms()` so sudden `150 ms -> 1,750 ms` Nezha pulse waves never trip false `Multi-TCP Failover` before delayed ACKs return.
+  - Raised QUIC `min_mtu` to `1340` so PLPMTUD under 15–20% loss never shrinks `max_datagram_size()` below `1,279 B` (`FecRepair`) and forces FEC frames onto head-of-line-blocked `fallback_tx`.
+
+---
+
 ## [2.2.3] - 2026-12-29
 
 ### Fixed

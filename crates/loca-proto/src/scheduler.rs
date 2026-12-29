@@ -300,7 +300,8 @@ impl CarrierPool {
     }
 
     /// Prefer dedicated `ControlUplinkOnly` carrier (e.g., CN2/9929 asymmetric link) first for
-    /// ACK/WindowUpdate return, then clean StealthTCP when UDP shows degradation, then min-RTT.
+    /// ACK/WindowUpdate return, then the strictly LOWEST-RTT alive carrier (NEVER banishing ACKs
+    /// onto a 1,700ms TCP stripe when TurboUDP is running at 180ms!).
     pub fn best_ack_carrier(&self) -> Option<(u32, CarrierKind, Arc<dyn Carrier>)> {
         let g = self.inner.read();
         let ctrl_only = g
@@ -319,38 +320,60 @@ impl CarrierPool {
         if ctrl_only.is_some() {
             return ctrl_only;
         }
-        let udp_unhealthy = g.slots.values().any(|s| {
-            s.carrier.kind() == CarrierKind::TurboUdp
-                && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
-                && (s.cc.unrecovered_loss_rate() >= 0.05 || s.health != CarrierHealth::Active)
-        });
-        if udp_unhealthy {
-            let clean_tcp = g
-                .slots
-                .values()
-                .filter(|s| {
-                    s.carrier.kind() == CarrierKind::StealthTcp
-                        && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
-                })
-                .min_by(|a, b| {
-                    let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
-                    let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
-                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()));
-            if clean_tcp.is_some() {
-                return clean_tcp;
-            }
-        }
         g.slots
             .values()
-            .filter(|s| !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining))
+            .filter(|s| {
+                !matches!(
+                    s.health,
+                    CarrierHealth::Dead | CarrierHealth::Draining | CarrierHealth::Throttled
+                )
+            })
             .min_by(|a, b| {
                 let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
                 let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
                 ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
             })
+            .or_else(|| {
+                g.slots
+                    .values()
+                    .filter(|s| !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining))
+                    .min_by(|a, b| {
+                        let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                        let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
             .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()))
+    }
+
+    /// Pick an opposite-kind alive carrier to mirror ACKs when SACK gaps exist, guaranteeing
+    /// `min(RTT_UDP, RTT_TCP)` ACK delivery under BOTH 20% UDP loss AND 100% UDP blackholes!
+    pub fn mirror_ack_carrier(
+        &self,
+        primary_id: u32,
+        primary_kind: CarrierKind,
+    ) -> Option<(u32, CarrierKind)> {
+        let g = self.inner.read();
+        let want_kind = match primary_kind {
+            CarrierKind::TurboUdp => CarrierKind::StealthTcp,
+            CarrierKind::StealthTcp => CarrierKind::TurboUdp,
+        };
+        g.slots
+            .values()
+            .filter(|s| {
+                s.carrier.id() != primary_id
+                    && s.carrier.kind() == want_kind
+                    && !matches!(
+                        s.health,
+                        CarrierHealth::Dead | CarrierHealth::Draining | CarrierHealth::Throttled
+                    )
+            })
+            .min_by(|a, b| {
+                let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|s| (s.carrier.id(), s.carrier.kind()))
     }
 
     pub fn remove_dead(&self) -> Vec<u32> {
@@ -562,10 +585,13 @@ impl CarrierPool {
                 .map(|s| {
                     // Allow full pulse-storm SRTT up to 2,200ms and jitter up to 400ms so adaptive
                     // ARQ RTO scales cleanly past 1,500-1,750ms evening waves without false firing!
+                    // Take max(transport_rtt, cc_srtt) so sudden Nezha RTT spikes adapt immediately.
+                    let cc_srtt = s.cc.srtt_ms();
                     let srtt = s
                         .carrier
                         .transport_rtt_ms()
-                        .unwrap_or_else(|| s.cc.srtt_ms())
+                        .map(|t| t.max(cc_srtt))
+                        .unwrap_or(cc_srtt)
                         .clamp(15.0, 2_200.0);
                     let jit = s.cc.jitter_ms().clamp(5.0, 400.0);
                     (srtt, jit)
@@ -587,7 +613,6 @@ impl CarrierPool {
                         s.health,
                         CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
                     )
-                    && s.cc.unrecovered_loss_rate() < 0.50
             })
             .unwrap_or(false)
     }
@@ -1001,14 +1026,8 @@ impl CarrierPool {
             }
             match priority {
                 Priority::P0 => !matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming),
-                Priority::P1 => {
-                    s.cc.unrecovered_loss_rate() >= 0.42
-                        || matches!(s.health, CarrierHealth::Throttled)
-                }
-                Priority::P2 => {
-                    s.cc.unrecovered_loss_rate() >= 0.60
-                        || matches!(s.health, CarrierHealth::Throttled)
-                }
+                Priority::P1 => matches!(s.health, CarrierHealth::Throttled),
+                Priority::P2 => matches!(s.health, CarrierHealth::Throttled),
             }
         };
 

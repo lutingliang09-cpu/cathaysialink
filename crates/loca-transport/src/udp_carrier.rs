@@ -108,11 +108,12 @@ fn build_transport_config(cc_cfg: CongestionConfig, obfs_enabled: bool) -> Arc<T
     transport.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
     // Sized cleanly below PPPoE 1480 / LTE 1420 MTU (accounting for 14B UDP obfs header when enabled)
-    // so 1228B data + 1279B FEC frames stay inside single datagrams with zero IP fragmentation.
+    // AND keep `min_mtu = 1340` so PLPMTUD under 15-20% loss NEVER drops `max_datagram_size()` below
+    // 1279B (`FecRepair` size) and forces FEC/StreamData onto head-of-line-blocked `fallback_tx`!
     let init_mtu = if obfs_enabled { 1360 } else { 1400 };
     let upper_mtu = if obfs_enabled { 1400 } else { 1440 };
     transport.initial_mtu(init_mtu);
-    transport.min_mtu(1280);
+    transport.min_mtu(1340);
     let mut mtu_disc = MtuDiscoveryConfig::default();
     mtu_disc.upper_bound(upper_mtu);
     transport.mtu_discovery_config(Some(mtu_disc));
@@ -360,7 +361,19 @@ impl Carrier for TurboUdpCarrier {
                 Err(_) => return Err(ProtoError::SessionClosed),
             }
         }
-        // Oversized frame (e.g. large FEC repair symbol on low-MTU path): send on fallback QUIC stream
+        // Oversized frame (e.g. large Datagram frame on low-MTU path): send on fallback QUIC stream
+        if matches!(
+            frame.frame_type,
+            loca_proto::FrameType::StreamData | loca_proto::FrameType::FecRepair
+        ) {
+            tracing::warn!(
+                carrier_id = self.id,
+                frame_type = ?frame.frame_type,
+                encoded_len = encoded.len(),
+                max_dg,
+                "TurboUdp fell back to reliable QUIC stream (potential HoL blocking)"
+            );
+        }
         let mut tx = self.fallback_tx.lock().await;
         let len_bytes = (encoded.len() as u16).to_be_bytes();
         tx.write_all(&len_bytes)
