@@ -3,8 +3,8 @@ mod outbound;
 mod panel;
 mod store;
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -18,7 +18,7 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -32,7 +32,7 @@ use axum::{
 use loca_proto::congestion::CongestionConfig;
 use loca_proto::logging::{init_logging, tail_lines, JsonlRecorder};
 use loca_proto::{
-    LocaSession, ProtocolTuning, SessionRole, TargetAddr, UpstreamProxyConfig,
+    Carrier, LocaSession, ProtocolTuning, SessionRole, TargetAddr, UpstreamProxyConfig,
 };
 use loca_transport::{
     accept_server_quic_multi, accept_server_tcp_multi, build_quic_server_endpoint,
@@ -41,8 +41,10 @@ use loca_transport::{
 };
 
 use crate::orchestrator::Orchestrator;
-use crate::panel::{build_panel_router, PanelSharedState};
-use crate::store::{hash_password, random_urlsafe, unix_now_secs, PanelDb};
+use crate::panel::{build_panel_router, LineLiveStats, PanelSharedState};
+use crate::store::{
+    domain_matches_rules, hash_password, random_urlsafe, unix_now_secs, PanelDb,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -114,6 +116,11 @@ struct Args {
     /// Run headless without starting the Panel HTTP Web UI
     #[arg(long)]
     no_panel: bool,
+
+    /// Standalone Dual-VPS asymmetric uplink/control L4 TCP relay mode (`LISTEN=UPSTREAM`, repeatable).
+    /// Example on a CN2/9929/CMIN2 VPS: `--relay-map 0.0.0.0:443=dl.example.com:443 --relay-map 0.0.0.0:8443=dl.example.com:8443`
+    #[arg(long = "relay-map", value_name = "LISTEN=UPSTREAM")]
+    relay_maps: Vec<String>,
 }
 
 struct LineTrafficCounter {
@@ -189,8 +196,16 @@ impl LineTrafficCounter {
     }
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 struct ManagedSession {
     line_id: String,
+    peer_ip: Mutex<IpAddr>,
     session: LocaSession,
     last_activity: Mutex<Instant>,
 }
@@ -200,6 +215,7 @@ struct ServerRuntime {
     replay_guard: Arc<ReplayGuard>,
     sessions: Arc<DashMap<u64, Arc<ManagedSession>>>,
     line_counters: Arc<DashMap<String, Arc<LineTrafficCounter>>>,
+    device_admit_lock: Mutex<()>,
     next_cid: AtomicU32,
 }
 
@@ -227,13 +243,69 @@ impl ServerRuntime {
         Ok(line.outbound.clone())
     }
 
-    fn get_or_create_session(&self, line_id: String, session_id: u64) -> LocaSession {
+    /// Admit an authenticated carrier onto an existing session (exempting IP roaming and Dual-VPS
+    /// CN2 control carriers!) or atomically enforce `line.max_devices` distinct-IP limits for new
+    /// sessions without TOCTOU races.
+    fn try_get_or_create_session(
+        &self,
+        line_id: String,
+        session_id: u64,
+        raw_peer_ip: IpAddr,
+        is_direct_udp: bool,
+    ) -> Result<LocaSession, TenantStatus> {
+        let peer_ip = canonical_ip(raw_peer_ip);
         if let Some(existing) = self.sessions.get(&session_id) {
             *existing.last_activity.lock() = Instant::now();
-            return existing.session.clone();
+            // Refresh peer IP on direct carriers (UDP always arrives direct, never via TCP CN2 relay)
+            // or roaming so active sessions never get pinned to a CN2 relay IP or stale Wi-Fi IP.
+            if is_direct_udp {
+                *existing.peer_ip.lock() = peer_ip;
+            }
+            return Ok(existing.session.clone());
         }
 
-        let target_mbps = self.panel.db.read().server.target_bandwidth_mbps;
+        let _admit_guard = self.device_admit_lock.lock();
+        if let Some(existing) = self.sessions.get(&session_id) {
+            *existing.last_activity.lock() = Instant::now();
+            if is_direct_udp {
+                *existing.peer_ip.lock() = peer_ip;
+            }
+            return Ok(existing.session.clone());
+        }
+
+        let (target_mbps, max_devices, line_outbound) = {
+            let now = unix_now_secs();
+            let db = self.panel.db.read();
+            let Some(line) = db.find_line(&line_id) else {
+                return Err(TenantStatus::Disabled);
+            };
+            let st = line.evaluate_status(now);
+            if st != TenantStatus::Active {
+                return Err(st);
+            }
+            (
+                db.server.target_bandwidth_mbps,
+                line.max_devices,
+                line.outbound.clone(),
+            )
+        };
+
+        if max_devices > 0 {
+            let mut active_ips: HashSet<IpAddr> = HashSet::new();
+            for entry in self.sessions.iter() {
+                let m = entry.value();
+                if m.line_id == line_id
+                    && !m.session.is_closed()
+                    && m.last_activity.lock().elapsed() <= Duration::from_secs(600)
+                {
+                    active_ips.insert(*m.peer_ip.lock());
+                }
+            }
+            if !active_ips.contains(&peer_ip) && (active_ips.len() as u32) >= max_devices {
+                return Err(TenantStatus::DeviceLimitExceeded);
+            }
+        }
+
         let mut tuning = ProtocolTuning::preset_tiktok_live();
         tuning.congestion.target_bps = (target_mbps.max(10) * 1_000_000) / 8;
         let (session, mut inc_streams, mut inc_dgrams) =
@@ -241,19 +313,16 @@ impl ServerRuntime {
 
         let managed = Arc::new(ManagedSession {
             line_id: line_id.clone(),
+            peer_ip: Mutex::new(peer_ip),
             session: session.clone(),
             last_activity: Mutex::new(Instant::now()),
         });
         self.sessions.insert(session_id, managed.clone());
+        drop(_admit_guard);
 
         // Proactively warm upstream residential SOCKS5 pool on session connect so initial page/media
         // bursts never pay 3-4 extra SOCKS5 handshake RTTs.
-        {
-            let db = self.panel.db.read();
-            if let Some(line) = db.find_line(&line_id) {
-                outbound::prewarm_upstream(&line.outbound);
-            }
-        }
+        outbound::prewarm_upstream(&line_outbound);
 
         // Spawn outbound TCP stream handler: resolves `line.outbound` LIVE on every dial so
         // editing a Country Line's residential IP in LocaPanel hot-applies with ZERO reconnects!
@@ -274,7 +343,16 @@ impl ServerRuntime {
                         let db = p.db.read();
                         match db.find_line(&lid) {
                             Some(line) if line.evaluate_status(now) == TenantStatus::Active => {
-                                line.outbound.clone()
+                                let host_str = inc.target.host_string();
+                                if domain_matches_rules(&host_str, &line.blocked_domains) {
+                                    debug!("Blocked TCP stream {host_str} by line {lid} domain rule");
+                                    return;
+                                }
+                                if domain_matches_rules(&host_str, &line.direct_domains) {
+                                    UpstreamProxyConfig::default()
+                                } else {
+                                    line.outbound.clone()
+                                }
                             }
                             _ => {
                                 debug!("Rejected new TCP stream on inactive line {lid}");
@@ -332,7 +410,16 @@ impl ServerRuntime {
                     let db = panel_udp.db.read();
                     match db.find_line(&lid_udp) {
                         Some(line) if line.evaluate_status(now) == TenantStatus::Active => {
-                            line.outbound.clone()
+                            let host_str = dg.target.host_string();
+                            if domain_matches_rules(&host_str, &line.blocked_domains) {
+                                debug!("Blocked UDP datagram {host_str} by line {lid_udp} domain rule");
+                                continue;
+                            }
+                            if domain_matches_rules(&host_str, &line.direct_domains) {
+                                UpstreamProxyConfig::default()
+                            } else {
+                                line.outbound.clone()
+                            }
                         }
                         _ => continue,
                     }
@@ -435,8 +522,8 @@ impl ServerRuntime {
             }
         });
 
-        info!("Created multi-tenant LocaSession {session_id:#x} for line={line_id}");
-        session
+        info!("Created multi-tenant LocaSession {session_id:#x} for line={line_id} (peer={peer_ip})");
+        Ok(session)
     }
 }
 
@@ -636,6 +723,17 @@ async fn query_dns_over_udp_direct(target: &TargetAddr, query: &[u8]) -> anyhow:
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    // Standalone Dual-VPS Asymmetric Relay Mode (`--relay-map LISTEN=UPSTREAM`)
+    if !args.relay_maps.is_empty() {
+        let _ = init_logging(
+            &args.data_dir.join("logs"),
+            "loca-relay",
+            "loca_server=info",
+        );
+        return run_relay_mode(&args.relay_maps).await;
+    }
+
     let db_path = args
         .config
         .clone()
@@ -864,13 +962,34 @@ async fn main() -> anyhow::Result<()> {
     let line_counters: Arc<DashMap<String, Arc<LineTrafficCounter>>> = Arc::new(DashMap::new());
 
     let sessions_for_live = sessions.clone();
-    let live_sessions_fn: Arc<dyn Fn() -> HashMap<String, usize> + Send + Sync> =
+    let live_sessions_fn: Arc<dyn Fn() -> HashMap<String, LineLiveStats> + Send + Sync> =
         Arc::new(move || {
-            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut stats: HashMap<String, (usize, HashSet<IpAddr>)> = HashMap::new();
             for entry in sessions_for_live.iter() {
-                *counts.entry(entry.value().line_id.clone()).or_insert(0) += 1;
+                let m = entry.value();
+                if !m.session.is_closed()
+                    && m.last_activity.lock().elapsed() <= Duration::from_secs(600)
+                {
+                    let e = stats.entry(m.line_id.clone()).or_default();
+                    e.0 += 1;
+                    e.1.insert(*m.peer_ip.lock());
+                }
             }
-            counts
+            stats
+                .into_iter()
+                .map(|(lid, (cnt, ips))| {
+                    let mut ip_list: Vec<String> = ips.into_iter().map(|ip| ip.to_string()).collect();
+                    ip_list.sort();
+                    (
+                        lid,
+                        LineLiveStats {
+                            sessions: cnt,
+                            active_ips: ip_list.len(),
+                            ip_list,
+                        },
+                    )
+                })
+                .collect()
         });
 
     let sessions_for_kick = sessions.clone();
@@ -906,6 +1025,7 @@ async fn main() -> anyhow::Result<()> {
         replay_guard: Arc::new(ReplayGuard::new()),
         sessions: sessions.clone(),
         line_counters: line_counters.clone(),
+        device_admit_lock: Mutex::new(()),
         next_cid: AtomicU32::new(1),
     });
 
@@ -1176,9 +1296,21 @@ async fn main() -> anyhow::Result<()> {
                         session_id,
                         carrier,
                     }) => {
-                        let sess = rt.get_or_create_session(line_id.clone(), session_id);
-                        sess.attach_carrier(carrier);
-                        debug!("Attached StealthTCP carrier {cid} for line={line_id} session={session_id:#x}");
+                        match rt.try_get_or_create_session(
+                            line_id.clone(),
+                            session_id,
+                            peer.ip(),
+                            false,
+                        ) {
+                            Ok(sess) => {
+                                sess.attach_carrier(carrier);
+                                debug!("Attached StealthTCP carrier {cid} for line={line_id} session={session_id:#x}");
+                            }
+                            Err(st) => {
+                                carrier.close();
+                                info!("Rejected StealthTCP from {peer} on line={line_id}: {:?}", st);
+                            }
+                        }
                     }
                     Ok(AcceptedTcp::Rejected { line_id, status }) => {
                         info!("Rejected StealthTCP from {peer} on line={line_id}: {:?}", status);
@@ -1208,6 +1340,7 @@ async fn main() -> anyhow::Result<()> {
         while let Some(incoming) = quic_endpoint.accept().await {
             let rt = rt_udp.clone();
             let cid = rt.next_cid.fetch_add(1, Ordering::Relaxed);
+            let peer_ip = incoming.remote_address().ip();
             tokio::spawn(async move {
                 let tenants = rt.panel.db.read().tenant_keys();
                 match accept_server_quic_multi(cid, incoming, &tenants, rt.replay_guard.clone())
@@ -1218,9 +1351,21 @@ async fn main() -> anyhow::Result<()> {
                         session_id,
                         carrier,
                     }) => {
-                        let sess = rt.get_or_create_session(line_id.clone(), session_id);
-                        sess.attach_carrier(carrier);
-                        debug!("Attached TurboUDP carrier {cid} for line={line_id} session={session_id:#x}");
+                        match rt.try_get_or_create_session(
+                            line_id.clone(),
+                            session_id,
+                            peer_ip,
+                            true,
+                        ) {
+                            Ok(sess) => {
+                                sess.attach_carrier(carrier);
+                                debug!("Attached TurboUDP carrier {cid} for line={line_id} session={session_id:#x}");
+                            }
+                            Err(st) => {
+                                carrier.close();
+                                info!("Rejected TurboUDP from {peer_ip} on line={line_id}: {:?}", st);
+                            }
+                        }
                     }
                     Ok(AcceptedQuic::Rejected { line_id, status }) => {
                         info!("Rejected TurboUDP on line={line_id}: {:?}", status);
@@ -1281,6 +1426,87 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// High-speed zero-DB L4 TCP bidirectional splice relay for Dual-VPS Asymmetric Uplink/Control
+/// (deployed on a premium CN2/9929/CMIN2 VPS forwarding `:443` / `:8443` to the main 4837 VPS).
+async fn run_relay_mode(relay_maps: &[String]) -> anyhow::Result<()> {
+    let mut parsed: Vec<(String, String)> = Vec::with_capacity(relay_maps.len());
+    for raw in relay_maps {
+        let Some((listen, upstream)) = raw.split_once('=') else {
+            anyhow::bail!("Invalid --relay-map '{raw}'; expected LISTEN=UPSTREAM (e.g. 0.0.0.0:443=dl.example.com:443)");
+        };
+        let l = listen.trim();
+        let u = upstream.trim();
+        if l.is_empty() || u.is_empty() {
+            anyhow::bail!("Invalid --relay-map '{raw}'; listen and upstream must be non-empty");
+        }
+        parsed.push((l.to_string(), u.to_string()));
+    }
+
+    let conn_limit = Arc::new(Semaphore::new(4096));
+    let mut handles = Vec::with_capacity(parsed.len());
+    for (listen_addr, upstream_addr) in parsed {
+        let listener = TcpListener::bind(&listen_addr).await?;
+        info!("CYL Dual-VPS Relay listening on {listen_addr} -> {upstream_addr}");
+        let sem = conn_limit.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let (mut inbound, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!("Relay accept error on {listen_addr}: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    debug!("Relay {listen_addr} reached 4096 concurrent connection cap; dropping {peer}");
+                    continue;
+                };
+                let up = upstream_addr.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = inbound.set_nodelay(true);
+                    match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&up)).await
+                    {
+                        Ok(Ok(mut outbound)) => {
+                            let _ = outbound.set_nodelay(true);
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut inbound,
+                                &mut outbound,
+                                64 * 1024,
+                                64 * 1024,
+                            )
+                            .await;
+                        }
+                        Ok(Err(e)) => debug!("Relay {peer} -> {up} connect failed: {e}"),
+                        Err(_) => debug!("Relay {peer} -> {up} connect timeout"),
+                    }
+                });
+            }
+        }));
+    }
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    info!("Shutting down CYL Dual-VPS Relay...");
+    for h in handles {
+        h.abort();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod dns_cache_tests {
     use super::*;
@@ -1325,5 +1551,15 @@ mod dns_cache_tests {
         let a2 = rewrite_dns_txid(&a1, &q2);
         assert_eq!(&a2[0..2], &[0xAB, 0xCD]);
         assert_eq!(&a2[2..], &a1[2..]);
+
+        // TTL=0 records must never be cached
+        let a_zero = build_sample_dns_answer([0x12, 0x34], "edge.example.com", [1, 2, 3, 4], 0);
+        assert_eq!(extract_dns_cache_ttl(&a_zero), None);
+
+        // Device limit TenantStatus round-trip
+        assert_eq!(
+            TenantStatus::from_code(TenantStatus::DeviceLimitExceeded as u8),
+            Some(TenantStatus::DeviceLimitExceeded)
+        );
     }
 }

@@ -9,7 +9,8 @@ use tokio::net::lookup_host;
 use tracing::{debug, info, warn};
 
 use loca_proto::{
-    Carrier, CarrierHealth, CarrierKind, EngineMode, LocaSession, NodeConfig, ProtoError,
+    Carrier, CarrierHealth, CarrierKind, CarrierRole, EngineMode, LocaSession, NodeConfig,
+    ProtoError,
 };
 
 use crate::tcp_carrier::StealthTcpCarrier;
@@ -72,6 +73,35 @@ impl ClientTransportManager {
             });
         }
 
+        // 3. Optional Phase 2 Asymmetric Control/Uplink Carrier supervisor
+        // (e.g., premium low-loss CN2/9929/CMIN2 endpoint dedicated to P0/ACK/WindowUpdate)
+        if let Some(ctrl_ep) = node
+            .tuning
+            .asymmetric_control_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            let node = node.clone();
+            let session = session.clone();
+            let shutdown = shutdown.clone();
+            let next_cid = next_cid.clone();
+            let rej = last_reject_reason.clone();
+            tokio::spawn(async move {
+                supervise_asymmetric_control_carrier(
+                    node,
+                    ctrl_ep,
+                    session,
+                    shutdown,
+                    next_cid,
+                    rej,
+                    allow_insecure_cert_for_test,
+                )
+                .await;
+            });
+        }
+
         Self {
             shutdown,
             last_reject_reason,
@@ -124,6 +154,7 @@ async fn supervise_tcp_pool(
             .iter()
             .filter(|c| {
                 c.kind == CarrierKind::StealthTcp
+                    && c.role != CarrierRole::ControlUplinkOnly
                     && !matches!(c.health, CarrierHealth::Dead | CarrierHealth::Draining)
             })
             .collect();
@@ -238,6 +269,128 @@ async fn supervise_tcp_pool(
         }
 
         tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+}
+
+/// Maintains a dedicated low-loss `ControlUplinkOnly` StealthTCP carrier to a secondary premium
+/// uplink/control relay (`asymmetric_control_endpoint`, e.g., CN2/9929/CMIN2 -> main 4837 VPS).
+/// Automatically falls back silently to primary bidirectional carriers if the relay is unreachable.
+async fn supervise_asymmetric_control_carrier(
+    node: NodeConfig,
+    ctrl_endpoint: String,
+    session: LocaSession,
+    shutdown: Arc<AtomicBool>,
+    next_cid: Arc<AtomicU32>,
+    last_reject_reason: Arc<Mutex<Option<String>>>,
+    allow_insecure_cert_for_test: bool,
+) {
+    let master_key = node.master_key();
+    let ctrl_addr = {
+        let ep = ctrl_endpoint.trim();
+        if ep.starts_with('[') && ep.contains("]:") {
+            ep.to_string()
+        } else if ep.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{ep}]:{}", node.tcp_port)
+        } else if ep.contains(':') {
+            ep.to_string()
+        } else {
+            format!("{ep}:{}", node.tcp_port)
+        }
+    };
+    let mut backoff_ms = 500u64;
+    let mut last_rotate_at = Instant::now();
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) || session.is_closed() {
+            break;
+        }
+        let snap = session.pool().snapshot();
+        let active_ctrls: Vec<_> = snap
+            .carriers
+            .iter()
+            .filter(|c| {
+                c.role == CarrierRole::ControlUplinkOnly
+                    && !matches!(c.health, CarrierHealth::Dead | CarrierHealth::Draining)
+            })
+            .collect();
+
+        let rotate_secs = node.tuning.tcp_rotate_secs.max(300);
+        let need_rotate = active_ctrls
+            .first()
+            .map(|c| last_rotate_at.elapsed() >= Duration::from_secs(60) && c.age_secs >= rotate_secs)
+            .unwrap_or(false);
+
+        if active_ctrls.is_empty() || need_rotate {
+            let cid = next_cid.fetch_add(1, Ordering::Relaxed);
+            match StealthTcpCarrier::connect_client_with_role(
+                cid,
+                CarrierRole::ControlUplinkOnly,
+                &ctrl_addr,
+                session.session_id(),
+                master_key,
+                &node.camouflage,
+                node.tuning.anytls_padding,
+                allow_insecure_cert_for_test,
+            )
+            .await
+            {
+                Ok(carrier) => {
+                    *last_reject_reason.lock() = None;
+                    let label = carrier.label();
+                    session.attach_carrier(carrier);
+                    session.announce_carrier_role(cid, CarrierRole::ControlUplinkOnly);
+                    let verified = session
+                        .warm_and_verify_carrier(
+                            cid,
+                            CarrierKind::StealthTcp,
+                            Duration::from_millis(2500),
+                        )
+                        .await;
+                    if verified {
+                        info!("Attached Asymmetric Control carrier {label} via {ctrl_addr}");
+                        last_rotate_at = Instant::now();
+                        backoff_ms = 500;
+                        for old in &active_ctrls {
+                            session.drain_carrier_gracefully(old.id);
+                            let sess_drain = session.clone();
+                            let old_id = old.id;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                sess_drain.kill_carrier(old_id);
+                            });
+                        }
+                    } else {
+                        warn!(
+                            "Asymmetric Control carrier {cid} via {ctrl_addr} failed RTT verify; keeping existing route"
+                        );
+                        session.kill_carrier(cid);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(15_000);
+                    }
+                }
+                Err(e) => {
+                    if let Some(ProtoError::LineRejected(msg)) = e.downcast_ref::<ProtoError>() {
+                        warn!("Asymmetric Control carrier rejected: {msg}");
+                        // Only surface reject banner if no healthy primary carriers exist
+                        let has_primary = session.pool().snapshot().carriers.iter().any(|c| {
+                            c.role != CarrierRole::ControlUplinkOnly
+                                && matches!(c.health, CarrierHealth::Active | CarrierHealth::Warming)
+                        });
+                        if !has_primary {
+                            *last_reject_reason.lock() = Some(msg.clone());
+                        }
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    } else {
+                        debug!("Asymmetric Control connect to {ctrl_addr} failed (primary links unaffected): {e}");
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(15_000);
+                    }
+                }
+            }
+            continue;
+        }
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
     }
 }
 

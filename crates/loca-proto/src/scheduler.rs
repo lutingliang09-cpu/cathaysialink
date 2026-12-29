@@ -44,6 +44,7 @@ pub struct CarrierSnapshot {
 
 pub struct CarrierSlot {
     pub carrier: Arc<dyn Carrier>,
+    pub role: CarrierRole,
     pub cc: DelayBoundedBrutal,
     pub health: CarrierHealth,
     pub inflight_bytes: u64,
@@ -65,8 +66,10 @@ pub struct CarrierSlot {
 impl CarrierSlot {
     fn new(carrier: Arc<dyn Carrier>, cc_cfg: CongestionConfig) -> Self {
         let now = Instant::now();
+        let role = carrier.role();
         Self {
             carrier,
+            role,
             cc: DelayBoundedBrutal::new(cc_cfg),
             health: CarrierHealth::Active,
             inflight_bytes: 0,
@@ -92,7 +95,7 @@ impl CarrierSlot {
         CarrierMetrics {
             id: self.carrier.id(),
             kind: self.carrier.kind(),
-            role: self.carrier.role(),
+            role: self.role,
             label: self.carrier.label(),
             health: self.health,
             srtt_ms: srtt,
@@ -230,6 +233,14 @@ impl CarrierPool {
             .unwrap_or(false)
     }
 
+    /// Update a carrier's dynamic routing role (e.g., server marks an incoming carrier as
+    /// `ControlUplinkOnly` when a client announces it via `SessionCtrl` over an asymmetric CN2 link).
+    pub fn set_carrier_role(&self, carrier_id: u32, role: CarrierRole) {
+        if let Some(slot) = self.inner.write().slots.get_mut(&carrier_id) {
+            slot.role = role;
+        }
+    }
+
     pub fn mark_draining(&self, carrier_id: u32) {
         if let Some(slot) = self.inner.write().slots.get_mut(&carrier_id) {
             if slot.health != CarrierHealth::Dead {
@@ -286,9 +297,26 @@ impl CarrierPool {
         }
     }
 
-    /// Prefer a clean active StealthTCP stripe for ACK return whenever UDP shows loss or degradation.
+    /// Prefer dedicated `ControlUplinkOnly` carrier (e.g., CN2/9929 asymmetric link) first for
+    /// ACK/WindowUpdate return, then clean StealthTCP when UDP shows degradation, then min-RTT.
     pub fn best_ack_carrier(&self) -> Option<(u32, CarrierKind, Arc<dyn Carrier>)> {
         let g = self.inner.read();
+        let ctrl_only = g
+            .slots
+            .values()
+            .filter(|s| {
+                s.role == CarrierRole::ControlUplinkOnly
+                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+            })
+            .min_by(|a, b| {
+                let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()));
+        if ctrl_only.is_some() {
+            return ctrl_only;
+        }
         let udp_unhealthy = g.slots.values().any(|s| {
             s.carrier.kind() == CarrierKind::TurboUdp
                 && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
@@ -628,12 +656,14 @@ impl CarrierPool {
             }
         };
 
-        // Precompute fastest alive TCP RTT to suppress slow ECMP straggler stripes (MPTCP BLEST/ECF rule!)
+        // Precompute fastest alive primary TCP RTT (excluding asymmetric ControlUplinkOnly carriers
+        // so a fast CN2 control link never distorts primary 4837 ECMP straggler thresholds!).
         let min_tcp_rtt = g
             .slots
             .values()
             .filter(|s| {
                 s.carrier.kind() == CarrierKind::StealthTcp
+                    && s.role != CarrierRole::ControlUplinkOnly
                     && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
             })
             .map(|s| s.carrier.transport_rtt_ms().unwrap_or_else(|| s.cc.srtt_ms()))
@@ -643,6 +673,7 @@ impl CarrierPool {
             .values()
             .filter(|s| {
                 s.carrier.kind() == CarrierKind::StealthTcp
+                    && s.role != CarrierRole::ControlUplinkOnly
                     && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
                     && s.carrier.transport_rtt_ms().unwrap_or_else(|| s.cc.srtt_ms())
                         <= min_tcp_rtt * 1.55 + 45.0
@@ -651,6 +682,7 @@ impl CarrierPool {
 
         let is_ecmp_straggler = |s: &CarrierSlot| -> bool {
             if s.carrier.kind() != CarrierKind::StealthTcp
+                || s.role == CarrierRole::ControlUplinkOnly
                 || fast_tcp_count == 0
                 || !min_tcp_rtt.is_finite()
             {
@@ -660,14 +692,15 @@ impl CarrierPool {
             rtt > min_tcp_rtt * 2.0 + 120.0
         };
 
-        // Soft-reserve the single lowest-RTT active TCP stripe for P0 critical traffic when >= 3
-        // healthy TCP stripes are active (keeps its kernel Send-Q at 0 bytes AND 0.00% packet loss,
+        // Soft-reserve the single lowest-RTT active primary TCP stripe for P0 critical traffic when >= 3
+        // healthy primary TCP stripes are active (keeps its kernel Send-Q at 0 bytes AND 0.00% packet loss,
         // completely immune to ISP evening-peak UDP QoS blackholes!).
         let reserved_p0_tcp_id: Option<u32> = if fast_tcp_count >= 3 {
             g.slots
                 .values()
                 .filter(|s| {
                     s.carrier.kind() == CarrierKind::StealthTcp
+                        && s.role != CarrierRole::ControlUplinkOnly
                         && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
                         && !is_ecmp_straggler(s)
                 })
@@ -689,8 +722,10 @@ impl CarrierPool {
             g.slots
                 .values()
                 .filter(|s| {
-                    let role_allows = match (s.carrier.role(), priority) {
-                        (CarrierRole::ControlUplinkOnly, Priority::P2) => false,
+                    // Keep ControlUplinkOnly strictly reserved for P0 signaling/ACKs so metered
+                    // CN2/9929 routes NEVER spill 1 MiB P1 Fast-Start or P2 bulk video!
+                    let role_allows = match (s.role, priority) {
+                        (CarrierRole::ControlUplinkOnly, Priority::P1 | Priority::P2) => false,
                         (CarrierRole::BulkDownlinkOnly, Priority::P0) => false,
                         _ => true,
                     };
@@ -720,7 +755,7 @@ impl CarrierPool {
         // (e.g., premium CN2/9929/CMIN2 link), route P0 control/signaling frames through it first.
         if priority == Priority::P0 {
             if let Some(ctrl_only) = pick_best(&|s| {
-                s.carrier.role() == CarrierRole::ControlUplinkOnly
+                s.role == CarrierRole::ControlUplinkOnly
                     && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
             }) {
                 return Some(ctrl_only);
@@ -882,6 +917,7 @@ impl CarrierPool {
             .values()
             .filter(|s| {
                 s.carrier.kind() == CarrierKind::StealthTcp
+                    && s.role != CarrierRole::ControlUplinkOnly
                     && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
             })
             .collect();

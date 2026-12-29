@@ -20,6 +20,7 @@ set -euo pipefail
 #   --repo owner/repo     Override GitHub repository (default: lutingliang09-cpu/cathaysialink)
 #   --skip-sidecars       Skip installing xray & hysteria binaries
 #   --uninstall-3xui      Stop & remove existing 3x-ui before installing
+#   --relay-map L=U       Deploy lightweight Dual-VPS CN2/9929 uplink relay service (repeatable)
 #   --non-interactive     Do not prompt for interactive input
 # ==============================================================================
 
@@ -30,6 +31,7 @@ DATA_DIR="/etc/locaproxy"
 CERT_DIR="${DATA_DIR}/certs"
 DB_FILE="${DATA_DIR}/panel_db.json"
 SERVICE_FILE="/etc/systemd/system/loca-server.service"
+RELAY_SERVICE_FILE="/etc/systemd/system/loca-relay.service"
 
 BINARY_PATH=""
 BINARY_URL=""
@@ -42,6 +44,7 @@ UDP_OBFS="true"
 SKIP_SIDECARS=0
 UNINSTALL_3XUI=0
 NON_INTERACTIVE=0
+RELAY_MAPS=()
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -66,6 +69,9 @@ while [[ $# -gt 0 ]]; do
     --udp-obfs)        UDP_OBFS="$2"; shift 2 ;;
     --skip-sidecars)   SKIP_SIDECARS=1; shift ;;
     --uninstall-3xui)  UNINSTALL_3XUI=1; shift ;;
+    --relay-map)
+      [[ $# -ge 2 ]] || { log_err "--relay-map 缺少参数 (示例: 0.0.0.0:443=dl.example.com:443)"; exit 1; }
+      RELAY_MAPS+=("$2"); shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     *) log_err "未知参数: $1"; exit 1 ;;
   esac
@@ -279,6 +285,52 @@ EOF
 
 ensure_deps
 cleanup_3xui
+
+# Lightweight Dual-VPS Uplink/Control Relay installation path (no panel / no DB / no sidecars)
+if [[ ${#RELAY_MAPS[@]} -gt 0 ]]; then
+  for m in "${RELAY_MAPS[@]}"; do
+    if [[ ! "${m}" =~ ^[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}=[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}$ ]]; then
+      log_err "非法的 --relay-map 参数: '${m}'（格式须为 HOST:PORT=UPSTREAM:PORT，禁止空格、换行或特殊符号）"
+      exit 1
+    fi
+  done
+  install_loca_server
+  apply_sysctl_tuning
+  mkdir -p "${DATA_DIR}/logs"
+  EXEC_ARGS="--data-dir ${DATA_DIR}"
+  for m in "${RELAY_MAPS[@]}"; do
+    EXEC_ARGS+=" --relay-map ${m}"
+  done
+  cat >"${RELAY_SERVICE_FILE}" <<EOF
+[Unit]
+Description=CathaysiaLink Dual-VPS Uplink/Control Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${INSTALL_BIN} ${EXEC_ARGS}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable loca-relay
+  systemctl restart loca-relay
+  sleep 1
+  echo ""
+  log_info "双机上行中转服务 (loca-relay) 已启动！"
+  for m in "${RELAY_MAPS[@]}"; do
+    echo "  转发映射: ${m}"
+  done
+  echo "  查看状态: systemctl status loca-relay --no-pager"
+  exit 0
+fi
+
 interactive_wizard
 
 PANEL_PORT="${PANEL_PORT:-20530}"

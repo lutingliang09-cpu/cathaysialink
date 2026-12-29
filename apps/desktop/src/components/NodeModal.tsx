@@ -37,6 +37,9 @@ export const NodeModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
   );
   const [udpObfs, setUdpObfs] = useState<boolean>(initial?.tuning.udp_obfs ?? true);
   const [udpObfsKey, setUdpObfsKey] = useState<string>(initial?.tuning.udp_obfs_key ?? "");
+  const [ctrlEndpoint, setCtrlEndpoint] = useState<string>(
+    initial?.tuning.asymmetric_control_endpoint ?? ""
+  );
   const [stripes, setStripes] = useState(String(initial?.tuning.tcp_stripe_count ?? 4));
   const [bwMbps, setBwMbps] = useState(
     String(Math.round(((initial?.tuning.congestion.target_bps ?? 25_000_000) * 8) / 1_000_000))
@@ -80,7 +83,7 @@ export const NodeModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
         udp_hop_interval_secs: 600,
         udp_obfs: udpObfs,
         udp_obfs_key: udpObfsKey.trim() ? udpObfsKey.trim() : null,
-        asymmetric_control_endpoint: initial?.tuning.asymmetric_control_endpoint ?? null,
+        asymmetric_control_endpoint: ctrlEndpoint.trim() ? ctrlEndpoint.trim() : null,
         congestion: {
           target_bps: Math.round(((Number(bwMbps) || 200) * 1_000_000) / 8),
           max_brutal_multiplier: 1.55,
@@ -204,6 +207,16 @@ export const NodeModal: React.FC<Props> = ({ initial, onSave, onClose }) => {
               placeholder="可选"
             />
           </div>
+        </div>
+
+        <div className="field">
+          <label>控制上行中转端点（双机上下行分离，可选）</label>
+          <input
+            className="input mono"
+            value={ctrlEndpoint}
+            onChange={(e) => setCtrlEndpoint(e.target.value)}
+            placeholder="留空单机直连，例如 cn2.example.com:443"
+          />
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
