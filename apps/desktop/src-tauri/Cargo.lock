@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "cathaysialink"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "loca-client",
  "loca-proto",
@@ -1927,7 +1927,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "loca-client"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "loca-proto"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "loca-transport"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "async-trait",

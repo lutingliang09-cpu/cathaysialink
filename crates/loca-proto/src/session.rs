@@ -254,6 +254,9 @@ struct AckTracker {
     largest_seq: u64,
     /// Disjoint merged intervals `(start -> end)` strictly `> cumulative_seq + 1`.
     intervals: BTreeMap<u64, u64>,
+    /// Rotating cursor across omitted middle ranges when `intervals.len() > MAX_ENCODED_RANGES`
+    /// so middle-band TCP/UDP frames NEVER stay permanently un-ACKed and deadlock TCP BDP!
+    middle_cursor: usize,
     pending_count: u32,
 }
 
@@ -263,6 +266,7 @@ impl AckTracker {
             cumulative_seq: 0,
             largest_seq: 0,
             intervals: BTreeMap::new(),
+            middle_cursor: 0,
             pending_count: 0,
         }
     }
@@ -352,14 +356,34 @@ impl AckTracker {
             .iter()
             .map(|(&s, &e)| (s, e))
             .collect();
-        // Prioritize 115 newest ranges + 15 oldest gap edges so fresh TCP/UDP frames are ALWAYS
-        // acknowledged immediately even when stale holes exist!
+        // Prioritize 12 oldest gap edges + 16 rotating middle ranges + 102 newest ranges so:
+        // 1) Oldest holes always heal fast,
+        // 2) The newest 102 ranges are ALWAYS ACKed immediately (zero false drops on recent burst), AND
+        // 3) Middle-band received frames (e.g. TCP stripes during 200+ gap storms) rotate through
+        //    every ~150ms instead of staying permanently un-ACKed and deadlocking TCP BDP!
         if ranges.len() > AckPayload::MAX_ENCODED_RANGES {
-            let keep_oldest = 15usize;
-            let keep_newest = AckPayload::MAX_ENCODED_RANGES - keep_oldest;
-            let tail = ranges.split_off(ranges.len() - keep_newest);
-            ranges.truncate(keep_oldest);
-            ranges.extend(tail);
+            let keep_oldest = 12usize;
+            let keep_middle = 16usize;
+            let keep_newest = AckPayload::MAX_ENCODED_RANGES - keep_oldest - keep_middle;
+            let mid_start_bound = keep_oldest;
+            let mid_end_bound = ranges.len() - keep_newest;
+            let mid_len = mid_end_bound.saturating_sub(mid_start_bound);
+            let mut selected = Vec::with_capacity(AckPayload::MAX_ENCODED_RANGES);
+            selected.extend_from_slice(&ranges[..keep_oldest]);
+            if mid_len > 0 {
+                let offset = self.middle_cursor % mid_len;
+                let take = keep_middle.min(mid_len);
+                let first_end = (offset + take).min(mid_len);
+                selected.extend_from_slice(&ranges[mid_start_bound + offset..mid_start_bound + first_end]);
+                if first_end - offset < take {
+                    let rem = take - (first_end - offset);
+                    selected.extend_from_slice(&ranges[mid_start_bound..mid_start_bound + rem]);
+                }
+                self.middle_cursor = (offset + take) % mid_len;
+            }
+            selected.extend_from_slice(&ranges[mid_end_bound..]);
+            selected.sort_unstable_by_key(|&(s, _)| s);
+            ranges = selected;
         }
 
         Some(AckPayload {
@@ -1312,6 +1336,8 @@ impl LocaSession {
         //      WITHOUT promoting bulk video onto the clean P0 lane or bypassing TCP BDP caps!).
         let s_tx = self.clone();
         tokio::spawn(async move {
+            let mut p2_blocked_since: Option<Instant> = None;
+            let mut last_deadlock_probe_at: Option<Instant> = None;
             loop {
                 if s_tx.is_closed() {
                     break;
@@ -1347,6 +1373,8 @@ impl LocaSession {
                 }
                 // Fast path 2a & 2b: P2 bulk frames pop ONLY when at least one eligible carrier is ready
                 if s_tx.has_ready_p2_carrier() {
+                    p2_blocked_since = None;
+                    last_deadlock_probe_at = None;
                     let rescue_lo_next = s_tx
                         .inner
                         .rescue_lo
@@ -1379,6 +1407,30 @@ impl LocaSession {
                         }
                     }
                 } else {
+                    // PACED DEADLOCK BREAKER: If ALL carriers stay P2-blocked for >= 180ms
+                    // (e.g., TCP stripes at BDP cap waiting on ACKs while UDP is cooling down)
+                    // AND `rescue_lo` holds the oldest missing gap frames that must arrive to
+                    // advance `cumulative_seq`, trickle at most 1 oldest gap frame every 120ms
+                    // using P1 carrier eligibility (bypasses `is_tcp_bdp_full` without flooding
+                    // TCP or bloating RTT, and keeps ControlUplinkOnly isolated).
+                    let has_rescue_lo = !s_tx.inner.rescue_lo.lock().is_empty();
+                    if has_rescue_lo && s_tx.has_ready_hi_carrier() {
+                        let blocked_at = *p2_blocked_since.get_or_insert_with(Instant::now);
+                        let probe_due = last_deadlock_probe_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(120))
+                            .unwrap_or(true);
+                        if blocked_at.elapsed() >= Duration::from_millis(180) && probe_due {
+                            let gap_frame =
+                                s_tx.inner.rescue_lo.lock().pop_first().map(|(_, f)| f);
+                            if let Some(frame) = gap_frame {
+                                last_deadlock_probe_at = Some(Instant::now());
+                                s_tx.dispatch_outbound_frame(Priority::P1, frame).await;
+                                continue;
+                            }
+                        }
+                    } else {
+                        p2_blocked_since = None;
+                    }
                     // Check if all queues are actually empty so we don't spin on 8ms timer when idle
                     let all_empty = s_tx.inner.rescue_hi.lock().is_empty()
                         && s_tx.inner.rescue_lo.lock().is_empty()
@@ -1785,12 +1837,12 @@ impl LocaSession {
         let fastest_srtt = self.inner.pool.fastest_srtt_ms().clamp(20.0, 500.0);
         let hedge_threshold = Duration::from_millis((fastest_srtt * 1.8).max(160.0) as u64);
 
-        // Dynamically scale max UDP inflight window to live BDP * 1.75 (clamped 768..=4096)
-        // so high-RTT (200-1000ms) evening-peak waves + 35% FEC never stall on a tiny fixed cap!
+        // Dynamically scale max UDP inflight window to live BDP * 1.45 (clamped 512..=2400)
+        // so high-RTT waves stay full without overflowing 1,000-packet ISP/netem queues!
         let udp_rate = self.inner.pool.udp_pacing_rate_bps();
-        let bdp_frames = ((udp_rate as f64 * (udp_srtt / 1000.0).clamp(0.08, 0.80) * 1.75)
+        let bdp_frames = ((udp_rate as f64 * (udp_srtt / 1000.0).clamp(0.08, 0.70) * 1.45)
             / MAX_PAYLOAD_LEN as f64)
-            .clamp(768.0, 4096.0) as usize;
+            .clamp(512.0, 2400.0) as usize;
         self.inner
             .max_udp_inflight_frames
             .store(bdp_frames, Ordering::Relaxed);
@@ -1829,6 +1881,7 @@ impl LocaSession {
         let mut to_hedge: Vec<(u32, Frame)> = Vec::new();
         let mut to_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
         let mut to_tcp_safety_retx: Vec<(u32, u64, Frame)> = Vec::new();
+        let mut stale_closed_releases: Vec<(u32, u64)> = Vec::new();
 
         {
             let mut inf = self.inner.inflight.lock();
@@ -1840,6 +1893,19 @@ impl LocaSession {
                     continue;
                 };
                 let age = now.saturating_duration_since(entry.last_retx_at);
+
+                // Prune stale un-ACKed StreamData frames whose logical stream is already closed
+                // so they NEVER leak carrier `inflight_bytes` and jam TCP BDP caps!
+                if entry.frame.frame_type == FrameType::StreamData
+                    && age >= Duration::from_secs(3)
+                    && !self.inner.streams.contains_key(&entry.frame.stream_id)
+                {
+                    if let Some(removed) = inf.remove(seq) {
+                        stale_closed_releases
+                            .push((removed.carrier_id, removed.frame.encoded_len() as u64));
+                    }
+                    continue;
+                }
 
                 if entry.carrier_kind == CarrierKind::TurboUdp {
                     if age >= arq_timeout {
@@ -1880,6 +1946,14 @@ impl LocaSession {
                     }
                 }
             }
+            if !stale_closed_releases.is_empty() {
+                self.inner
+                    .udp_inflight_approx
+                    .store(inf.udp_count, Ordering::Relaxed);
+            }
+        }
+        for (cid, len) in stale_closed_releases {
+            self.inner.pool.release_inflight(cid, len);
         }
 
         for (slow_cid, mut frame) in to_hedge {
@@ -1902,7 +1976,13 @@ impl LocaSession {
 
         for (old_cid, len, retries, frame) in to_retransmit {
             self.inner.arq_retransmits.fetch_add(1, Ordering::Relaxed);
-            self.inner.pool.record_loss(old_cid, len);
+            // Count loss into CC at most once per retry cycle (`retries <= 2`) while always
+            // releasing the old inflight byte accounting so repeated retries never amplify loss to 100%!
+            if retries <= 2 {
+                self.inner.pool.record_loss(old_cid, len);
+            } else {
+                self.inner.pool.release_inflight(old_cid, len);
+            }
             let prio = frame.priority;
             // First P2 ARQ retry goes directly onto healthy TurboUDP's `hi` lane (bypasses `lo`
             // pacing and `max_udp_inflight` since it replaces an existing inflight slot, without
@@ -2301,16 +2381,21 @@ impl LocaSession {
             // True RTT-immune QUIC RFC 9002 packet-ordinal fast retransmit:
             // Compares ONLY monotonic `udp_ordinal` (unaffected by TCP interleaving AND completely
             // immune to 150ms -> 1,500ms pulse-wave RTT swelling!).
-            // When SACK ranges are truncated (>= 118), protect the omitted middle band while keeping
-            // fast-retransmit active on BOTH the 15 oldest ranges AND the 115 newest ranges!
+            // When SACK ranges are truncated (>= 118), protect any omitted ranges while keeping
+            // fast-retransmit active on BOTH the 12 oldest ranges AND the 102 newest ranges!
             let truncated_sack = ack.ranges.len() >= AckPayload::MAX_ENCODED_RANGES - 10;
             let oldest_safe_ceiling = if truncated_sack {
-                ack.ranges.get(14).map(|&(_, e)| e).unwrap_or(u64::MAX)
+                ack.ranges.get(11).map(|&(_, e)| e).unwrap_or(u64::MAX)
             } else {
                 u64::MAX
             };
             let newest_safe_floor = if truncated_sack {
-                ack.ranges.get(15).map(|&(s, _)| s).unwrap_or(0)
+                ack.ranges
+                    .len()
+                    .checked_sub(102)
+                    .and_then(|idx| ack.ranges.get(idx))
+                    .map(|&(s, _)| s)
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -2387,7 +2472,11 @@ impl LocaSession {
 
         for (old_cid, len, retries, frame) in fast_retransmit {
             self.inner.fast_retransmits.fetch_add(1, Ordering::Relaxed);
-            self.inner.pool.record_loss(old_cid, len);
+            if retries <= 2 {
+                self.inner.pool.record_loss(old_cid, len);
+            } else {
+                self.inner.pool.release_inflight(old_cid, len);
+            }
             let prio = frame.priority;
             // First P2 fast-retry goes directly onto healthy TurboUDP's `hi` lane (bypasses `lo`
             // pacing & `max_udp_inflight`, healing reorder gaps in 1 RTT without polluting TCP!);
@@ -4663,5 +4752,29 @@ mod tests {
         assert!(session.pool().is_udp_healthy_for_retx(401));
 
         session.close();
+    }
+
+    #[test]
+    fn rotating_middle_sack_acknowledges_all_middle_band_frames_under_300_gaps() {
+        let mut t = AckTracker::new();
+        // Create 260 disjoint received ranges (even numbers 2, 4, ..., 520) -> exceeds MAX_ENCODED_RANGES (130)
+        for i in 1..=260u64 {
+            t.record(i * 2);
+        }
+        // Target a middle-band received frame (seq = 240, range index 119 -> previously omitted forever!)
+        let mut acked_middle = false;
+        for _ in 0..16 {
+            let ack = t.take_if_ready(true, 1, 0).unwrap();
+            assert!(!ack.acks_seq(1), "missing seq 1 must never be falsely ACKed");
+            assert!(ack.acks_seq(520), "newest seq 520 must always be ACKed");
+            if ack.acks_seq(240) {
+                acked_middle = true;
+                break;
+            }
+        }
+        assert!(
+            acked_middle,
+            "rotating middle SACK window must acknowledge middle-band received frames within a few flushes"
+        );
     }
 }

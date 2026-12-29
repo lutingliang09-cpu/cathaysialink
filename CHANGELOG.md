@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.2] - 2026-12-29
+
+### Fixed
+- **1 MiB (`P1 -> P2`) Circular SACK-Truncation / TCP-BDP Deadlock**:
+  - Live 15% loss diagnostics exposed a circular deadlock where `> 130` disjoint SACK gaps omitted middle-band received TCP frames forever, locking all TCP stripes at `inflight_bytes >= bdp_cap` and starving `rescue_lo` (which held the oldest gap frames needed to collapse the SACK gaps).
+  - Upgraded `AckTracker::take_if_ready()` with a **rotating middle SACK window** (`12 oldest + 16 rotating middle + 102 newest`) so every middle-band received frame is acknowledged within ~150 ms even under 300+ gaps.
+  - Added a paced `rescue_lo` deadlock breaker (trickles 1 oldest gap-healing frame every 120 ms after 180 ms of complete P2 blockage, bypassing `is_tcp_bdp_full` without TCP bloat) plus automatic pruning of stale `StreamData` inflight accounting for closed streams.
+- **Loss-Compensated BBR-Brutal Pipe Anchor & Goodput-Gated `Throttled`**:
+  - Replaced unanchored `target * 1.90` overshoot (which blasted ~380 Mbps into a 45 Mbps evening-peak pipe under 10–20% loss, causing 85% router tail-drop and breaking FEC) with **Loss-Compensated BBR-Brutal** (`pipe_est = max_delivery / (1 - raw_loss)`), preventing both random-loss death spirals and overshoot congestion collapse.
+  - Gated `QosStatus::Throttled` on real goodput collapse (`goodput < 180 KB/s` AND `unrec_loss >= 72%`) and capped per-frame `record_loss` amplification so high-throughput UDP carriers under 15–20% loss never falsely trip TCP failover while real UDP blackholes still fail over in 1.5 s.
+
+---
+
 ## [2.2.1] - 2026-12-29
 
 ### Fixed

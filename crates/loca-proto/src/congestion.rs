@@ -29,9 +29,9 @@ impl Default for CongestionConfig {
     fn default() -> Self {
         Self {
             target_bps: 12_500_000, // 100 Mbps default ceiling
-            max_brutal_multiplier: 1.90,
+            max_brutal_multiplier: 1.55,
             queue_delay_threshold_ms: 85,
-            qos_loss_threshold: 0.65,
+            qos_loss_threshold: 0.72,
             qos_trigger_ms: 1500,
         }
     }
@@ -251,44 +251,54 @@ impl DelayBoundedBrutal {
         // paired with BBR-style delivery-rate ceiling anchor when overshooting a real ISP pipe
         // (e.g. target=250 Mbps on a 120 Mbps Unicom pipe locks cleanly onto ~115 Mbps instead of
         // oscillating 250 -> 50% loss -> 56 Mbps!).
+        // True Loss-Compensated BBR-Brutal:
+        // Estimate the real physical pipe bandwidth as `pipe_est = max_delivery / (1 - raw_loss)`.
+        // - Under 20% random loss on a 45 Mbps pipe (delivery = 36 Mbps):
+        //   `pipe_est = 36 / 0.80 = 45 Mbps`, pacing = `45 * 1.25 = 56 Mbps`!
+        //   -> ZERO random-loss death spiral AND ZERO 380 Mbps overshoot congestion collapse!
+        // - When `delivery_measured` is not yet established (cold start), probe gently up to `target`.
         let target = self.cfg.target_bps as f64;
         let delay_gain = if queue_delay_ms > self.cfg.queue_delay_threshold_ms as f64 {
             let excess = queue_delay_ms - self.cfg.queue_delay_threshold_ms as f64;
-            (1.0 - (excess / 220.0)).clamp(0.45, 1.0)
+            (1.0 - (excess / 260.0)).clamp(0.45, 1.0)
         } else {
             1.0
         };
 
-        let desired = if unrec_loss >= 0.45 && (acked + fec) >= 128 * 1024 {
-            // Severe ISP policer cliff detected: back off near measured delivery ceiling
-            let anchor = (self.max_delivery_bps as f64 * 0.90).clamp(250_000.0, target);
-            anchor * delay_gain
-        } else {
-            // Zero-stall Brutal loss compensation up to 45% wire loss (capped by max_brutal_multiplier).
-            // CRITICAL: Only clamp to BBR `max_delivery_bps` when TRUE queuing delay (`queue_delay_ms > 55ms`)
-            // proves bufferbloat — NEVER clamp on pure random evening-peak packet loss, which would
-            // otherwise cause a throughput death spiral under 15–25% random loss!
-            let comp = (1.0 / (1.0 - raw_loss.min(0.45))).min(self.cfg.max_brutal_multiplier);
-            let effective_base = if (acked + fec) >= 512 * 1024 && queue_delay_ms > 55.0 {
-                (self.max_delivery_bps as f64 * 1.18)
-                    .clamp((target * 0.18).max(2_000_000.0), target)
+        let comp = (1.0 / (1.0 - raw_loss.min(0.40))).min(self.cfg.max_brutal_multiplier);
+        let desired = if self.delivery_measured && (acked + fec) >= 256 * 1024 {
+            // Loss-compensated true pipe capacity anchor: prevents blasting 380 Mbps into a
+            // 45 Mbps evening-peak ISP pipe while preserving full goodput under 10-25% random loss!
+            let pipe_est = (self.max_delivery_bps as f64 * comp)
+                .clamp((target * 0.15).max(2_000_000.0), target);
+            let probe_gain = if queue_delay_ms > 55.0 {
+                1.05
+            } else if unrec_loss >= 0.45 {
+                0.92
             } else {
-                target
+                1.22
             };
-            (effective_base * comp * delay_gain)
+            (pipe_est * probe_gain * delay_gain)
+                .clamp(250_000.0, target * self.cfg.max_brutal_multiplier)
+        } else {
+            (target * comp * delay_gain)
                 .clamp(250_000.0, target * self.cfg.max_brutal_multiplier)
         };
         self.pacing_rate_bps = desired as u64;
 
-        // Compute BDP-aligned cwnd with 1.5x pacing headroom (hard-capped at 8 MB for high-RTT 4K + FEC)
+        // Compute BDP-aligned cwnd with 1.4x pacing headroom (hard-capped at 4 MB to avoid netem/BRAS tail-drop)
         let rtt_secs = (self.srtt_ms / 1000.0).clamp(0.01, 2.0);
-        self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.50) as u64)
-            .clamp(96 * 1024, 8_000_000);
+        self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.40) as u64)
+            .clamp(96 * 1024, 4_000_000);
 
-        // Track sustained QoS throttling cliff
+        // Track sustained QoS throttling cliff:
+        // ONLY flag `Throttled` when unrecovered loss >= threshold AND actual delivered goodput
+        // has genuinely collapsed (< 180 KB/s = 1.44 Mbps)! A carrier actively delivering 5-40 Mbps
+        // through 15-20% evening loss or a pulse storm is NEVER blackholed and must NOT fail over!
         let total = acked + lost + fec;
-        let looks_throttled =
-            total >= 16 * 1024 && unrec_loss >= self.cfg.qos_loss_threshold;
+        let looks_throttled = total >= 16 * 1024
+            && unrec_loss >= self.cfg.qos_loss_threshold
+            && goodput < 180_000;
         if looks_throttled {
             if self.throttled_since.is_none() {
                 self.throttled_since = Some(now);
@@ -401,10 +411,10 @@ mod tests {
         }
         assert!(cc.pacing_rate_bps() < 7_500_000);
 
-        // Simulate ISP UDP QoS 70% drop for > 500ms
+        // Simulate ISP UDP QoS 80% drop (blackhole cliff) for > 500ms
         for i in 0..40 {
             let t = t0 + Duration::from_millis(i * 25);
-            if i % 10 < 7 {
+            if i % 10 < 8 {
                 cc.on_loss(1200, t);
             } else {
                 cc.on_ack(1200, 0, t);
@@ -476,6 +486,8 @@ mod tests {
         let t0 = Instant::now();
         cc.on_rtt_sample(Duration::from_millis(170));
         // Send > 1.5 MB across 1.5s with 20% random loss and stable RTT (no bufferbloat)
+        // Delivered rate ~0.96 MB/s -> loss-compensated pipe estimate = 1.2 MB/s -> anchored smoothly
+        // without death-spiraling AND without blasting 380 Mbps into a smaller physical pipe!
         for i in 0..150 {
             let t = t0 + Duration::from_millis(i * 10);
             if i % 5 == 0 {
@@ -487,10 +499,15 @@ mod tests {
                 cc.on_rtt_sample(Duration::from_millis(185)); // +15ms normal jitter, no bloat
             }
         }
-        // Must compensate 20% random loss (pacing >= target * 1.20) instead of death-spiraling!
+        // Must preserve >= target*0.15 floor and NEVER collapse or falsely flag Throttled!
         assert!(
-            cc.pacing_rate_bps() >= 18_000_000,
+            cc.pacing_rate_bps() >= 2_500_000,
             "random 20% loss must compensate rather than collapse; got {}",
+            cc.pacing_rate_bps()
+        );
+        assert!(
+            cc.pacing_rate_bps() <= 16_000_000,
+            "pipe anchor must prevent 380 Mbps overshoot avalanche; got {}",
             cc.pacing_rate_bps()
         );
         assert_eq!(cc.qos_status(t0 + Duration::from_millis(1600)), QosStatus::Healthy);
