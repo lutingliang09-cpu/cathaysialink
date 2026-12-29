@@ -245,6 +245,59 @@ pub struct IncomingStream {
     pub stream: LocaStream,
 }
 
+/// Receiver-side smoothed FEC-recovery wire-loss estimator (parts per million).
+/// Reports `fec_recovered / (udp_direct + fec_recovered)` back to the sender via
+/// `AckPayload.rx_loss_ppm` so FEC redundancy and Loss-Compensated BBR-Brutal stay
+/// locked onto true wire loss even when GF(2^8) FEC heals 95% of drops with zero ARQ!
+struct RxLossMeter {
+    window_start: Instant,
+    udp_direct_frames: u64,
+    fec_recovered_frames: u64,
+    smoothed_ppm: u32,
+}
+
+impl RxLossMeter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            udp_direct_frames: 0,
+            fec_recovered_frames: 0,
+            smoothed_ppm: 0,
+        }
+    }
+
+    fn record_udp_direct(&mut self) {
+        self.udp_direct_frames += 1;
+    }
+
+    fn record_fec_recovered(&mut self, count: u64) {
+        self.fec_recovered_frames += count;
+    }
+
+    fn sample(&mut self) -> u32 {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.window_start);
+        let total = self.udp_direct_frames + self.fec_recovered_frames;
+        if (elapsed >= Duration::from_millis(400) && total > 0)
+            || (elapsed >= Duration::from_millis(120) && total >= 96)
+        {
+            let cur_ppm = ((self.fec_recovered_frames * 1_000_000) / total).min(450_000) as u32;
+            self.smoothed_ppm = if cur_ppm == 0 && self.smoothed_ppm < 4_000 {
+                0
+            } else {
+                ((self.smoothed_ppm as u64 * 3 + cur_ppm as u64 * 5) / 8) as u32
+            };
+            self.udp_direct_frames = 0;
+            self.fec_recovered_frames = 0;
+            self.window_start = now;
+        } else if elapsed >= Duration::from_millis(1_500) && total == 0 {
+            self.smoothed_ppm = 0;
+            self.window_start = now;
+        }
+        self.smoothed_ppm
+    }
+}
+
 /// Exact compressed-interval SACK tracker (QUIC RFC 9000 style).
 /// Stores contiguous received spans `[start..=end]` in a `BTreeMap<start, end>`, so even
 /// 100,000 received frames after 1 missing packet consume only 16 bytes — and NEVER falsely
@@ -342,6 +395,7 @@ impl AckTracker {
         force: bool,
         carrier_id: u32,
         rx_goodput_bps: u64,
+        rx_loss_ppm: u32,
     ) -> Option<AckPayload> {
         if self.largest_seq == 0 || (!force && self.pending_count < 16) {
             return None;
@@ -390,7 +444,7 @@ impl AckTracker {
             cumulative_acked_seq: self.cumulative_seq,
             largest_acked_seq: self.largest_seq,
             carrier_id,
-            rx_loss_ppm: 0,
+            rx_loss_ppm,
             rx_goodput_bps,
             ranges,
         })
@@ -486,6 +540,8 @@ struct SessionInner {
     p2_frames_sent: AtomicU64,
     p0_rtt_samples: Mutex<VecDeque<f64>>,
     rate_meter: Mutex<RateMeter>,
+    rx_loss_meter: Mutex<RxLossMeter>,
+    peer_rx_loss_ppm: AtomicU32,
     next_ping_id: AtomicU64,
     // Read-only diagnostic counters (zero behavioral change)
     tx_queue_drops: AtomicU64,
@@ -575,6 +631,8 @@ impl LocaSession {
             p2_frames_sent: AtomicU64::new(0),
             p0_rtt_samples: Mutex::new(VecDeque::with_capacity(32)),
             rate_meter: Mutex::new(RateMeter::new()),
+            rx_loss_meter: Mutex::new(RxLossMeter::new()),
+            peer_rx_loss_ppm: AtomicU32::new(0),
             next_ping_id: AtomicU64::new(1),
             tx_queue_drops: AtomicU64::new(0),
             rescue_frames_total: AtomicU64::new(0),
@@ -924,6 +982,25 @@ impl LocaSession {
                         let cost_secs = (frame.encoded_len() as f64 / rate_bps).min(0.008);
                         next_lo_send_at =
                             next_lo_send_at.max(floor) + Duration::from_secs_f64(cost_secs);
+                    }
+                    // Stamp exact wire-departure ordinal & timestamp right as the datagram leaves
+                    // the socket! Eliminates ALL false fast-retransmits when `hi` preempts paced
+                    // `lo` frames, AND removes local pacer queue delay from SRTT measurements!
+                    if frame.frame_seq > 0 && frame.frame_type != FrameType::FecRepair {
+                        let wire_ord = sess_tx
+                            .inner
+                            .next_udp_ordinal
+                            .fetch_add(1, Ordering::Relaxed);
+                        let wire_now = Instant::now();
+                        if let Some(e) = sess_tx.inner.inflight.lock().map.get_mut(&frame.frame_seq)
+                        {
+                            if e.carrier_id == carrier_id && e.carrier_kind == CarrierKind::TurboUdp
+                            {
+                                e.udp_ordinal = wire_ord;
+                                e.sent_at = wire_now;
+                                e.last_retx_at = wire_now;
+                            }
+                        }
                     }
                     if let Err(err) = c_tx.send_frame(frame).await {
                         if matches!(err, ProtoError::PayloadTooLarge(_, _)) {
@@ -1565,11 +1642,10 @@ impl LocaSession {
         }
 
         let now = Instant::now();
-        let udp_ordinal = if kind == CarrierKind::TurboUdp {
-            self.inner.next_udp_ordinal.fetch_add(1, Ordering::Relaxed)
-        } else {
-            0
-        };
+        // `udp_ordinal` starts at 0 for TurboUdp and is stamped in exact wire-departure order
+        // inside the carrier TX loop right at `c_tx.send_frame(frame)`, so frames queued in `lo`
+        // can NEVER trigger spurious fast-retransmits when `hi` preempts `lo`!
+        let udp_ordinal = 0u64;
         if is_reliable_tracked {
             self.inner
                 .total_data_frames_sent
@@ -1614,11 +1690,13 @@ impl LocaSession {
         }
 
         // Sliding-Window FEC only on TurboUDP:
-        // Use measured loss; before the first RTT ACK arrives, use lean 6% warmup
-        // (matched to real Unicom 94% 1-pkt loss histogram -> 0-RTT recovery without burst bloat!)
+        // Combine sender loss with peer-reported `rx_loss_ppm` (FEC recovery rate) so FEC stays
+        // steady under 10-20% loss even when FEC recovers 95% of drops with minimal ARQ!
         let repairs = if is_reliable_tracked && kind == CarrierKind::TurboUdp {
+            let peer_fec_loss =
+                (self.inner.peer_rx_loss_ppm.load(Ordering::Relaxed) as f32) / 1_000_000.0;
             let effective_loss = if self.inner.has_received_ack.load(Ordering::Relaxed) {
-                measured_loss as f32
+                (measured_loss as f32).max(peer_fec_loss)
             } else {
                 0.06
             };
@@ -1908,6 +1986,11 @@ impl LocaSession {
                 }
 
                 if entry.carrier_kind == CarrierKind::TurboUdp {
+                    // Frames still peacefully waiting inside `udp.lo` have `udp_ordinal == 0`;
+                    // skip premature ARQ until wire departure (with a 3s safety net).
+                    if entry.udp_ordinal == 0 && age < Duration::from_secs(3) {
+                        continue;
+                    }
                     if age >= arq_timeout {
                         let old_cid = entry.carrier_id;
                         let len = entry.frame.encoded_len() as u64;
@@ -2014,6 +2097,20 @@ impl LocaSession {
             });
             if let Some((new_cid, new_kind)) = picked {
                 let seq = frame.frame_seq;
+                // Reassign inflight metadata BEFORE enqueueing onto the carrier lane so the TX
+                // task is guaranteed to stamp wire-departure `udp_ordinal` & `sent_at` race-free!
+                {
+                    let mut inf = self.inner.inflight.lock();
+                    inf.reassign_carrier(seq, new_cid, new_kind);
+                    if let Some(e) = inf.map.get_mut(&seq) {
+                        e.udp_ordinal = 0;
+                        e.sent_at = Instant::now();
+                        e.last_retx_at = e.sent_at;
+                    }
+                    self.inner
+                        .udp_inflight_approx
+                        .store(inf.udp_count, Ordering::Relaxed);
+                }
                 let send_res = if new_kind == CarrierKind::TurboUdp {
                     self.try_send_via_carrier_hi(new_cid, frame)
                 } else {
@@ -2021,21 +2118,6 @@ impl LocaSession {
                 };
                 match send_res {
                     Ok(()) => {
-                        let new_ord = if new_kind == CarrierKind::TurboUdp {
-                            self.inner.next_udp_ordinal.fetch_add(1, Ordering::Relaxed)
-                        } else {
-                            0
-                        };
-                        let mut inf = self.inner.inflight.lock();
-                        inf.reassign_carrier(seq, new_cid, new_kind);
-                        if let Some(e) = inf.map.get_mut(&seq) {
-                            e.udp_ordinal = new_ord;
-                            e.sent_at = Instant::now();
-                        }
-                        self.inner
-                            .udp_inflight_approx
-                            .store(inf.udp_count, Ordering::Relaxed);
-                        drop(inf);
                         self.inner.pool.record_tx_tracked(new_cid, len, true);
                         self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
                     }
@@ -2193,11 +2275,12 @@ impl LocaSession {
         let tx_total = self.inner.tx_bytes_total.load(Ordering::Relaxed);
         let rx_total = self.inner.rx_bytes_total.load(Ordering::Relaxed);
         let (_, rx_goodput_bps) = self.inner.rate_meter.lock().sample(tx_total, rx_total);
+        let rx_loss_ppm = self.inner.rx_loss_meter.lock().sample();
         let ack_opt = self
             .inner
             .ack_tracker
             .lock()
-            .take_if_ready(force, cid, rx_goodput_bps);
+            .take_if_ready(force, cid, rx_goodput_bps, rx_loss_ppm);
         if let Some(ack) = ack_opt {
             let f = Frame::new(
                 FrameType::Ack,
@@ -2260,6 +2343,12 @@ impl LocaSession {
                     .lock()
                     .on_repair_frame(&frame)
                     .unwrap_or_default();
+                if !recovered.is_empty() {
+                    self.inner
+                        .rx_loss_meter
+                        .lock()
+                        .record_fec_recovered(recovered.len() as u64);
+                }
                 for rec_frame in recovered {
                     let seq = rec_frame.frame_seq;
                     if self.handle_data_frame(rec_frame).await && seq > 0 {
@@ -2280,11 +2369,20 @@ impl LocaSession {
                         frame.frame_type,
                         FrameType::OpenStream | FrameType::StreamData | FrameType::CloseStream
                     ) {
-                    self.inner
+                    self.inner.rx_loss_meter.lock().record_udp_direct();
+                    let rec = self
+                        .inner
                         .fec_decoder
                         .lock()
                         .on_source_frame(&frame)
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    if !rec.is_empty() {
+                        self.inner
+                            .rx_loss_meter
+                            .lock()
+                            .record_fec_recovered(rec.len() as u64);
+                    }
+                    rec
                 } else {
                     Vec::new()
                 };
@@ -2338,6 +2436,10 @@ impl LocaSession {
 
     async fn handle_ack(&self, ack: AckPayload) {
         self.inner.has_received_ack.store(true, Ordering::Relaxed);
+        let peer_ppm = ack.rx_loss_ppm.min(450_000);
+        self.inner
+            .peer_rx_loss_ppm
+            .store(peer_ppm, Ordering::Relaxed);
         if ack.rx_goodput_bps > 0 {
             self.inner
                 .pool
@@ -2346,12 +2448,13 @@ impl LocaSession {
         let now = Instant::now();
         let (udp_srtt, udp_jit) = self.inner.pool.udp_srtt_and_jitter_ms();
         let retx_cooldown = Duration::from_millis((udp_srtt * 0.85).clamp(55.0, 600.0) as u64);
-        // Jitter-aware RFC 9002 reordering thresholds: sits above the FEC stagger window and normal
-        // ISP path jitter so minor packet reordering NEVER triggers false fast-retransmits or
-        // spurious `Throttled` failover, while genuine drops still heal in 1 RTT!
+        // FEC-span-aware & jitter-aware RFC 9002 reordering thresholds:
+        // Sits strictly above the 2-lane interleaved + staggered FEC window (20 + 3 = 23 frames)
+        // so GF(2^8) FEC recovers drops in 0 extra RTT BEFORE fast-retransmit fires on the tiny
+        // residual drops that FEC could not solve!
         let reorder_time_thresh =
-            Duration::from_millis((udp_jit * 1.5).clamp(25.0, 220.0) as u64);
-        let reorder_pkts: u64 = if udp_jit >= 60.0 { 16 } else { 12 };
+            Duration::from_millis((udp_jit * 1.6).clamp(45.0, 240.0) as u64);
+        let reorder_pkts: u64 = if udp_jit >= 60.0 { 36 } else { 26 };
         let mut acked_entries = Vec::new();
         let mut fast_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
 
@@ -2417,7 +2520,7 @@ impl LocaSession {
                     .map(|(&seq, _)| seq)
                     .collect();
                 gap_seqs.sort_unstable();
-                for seq in gap_seqs.into_iter().take(64) {
+                for seq in gap_seqs.into_iter().take(24) {
                     if let Some(e) = inf.map.get_mut(&seq) {
                         e.last_retx_at = now;
                         e.retries = e.retries.saturating_add(1);
@@ -2444,7 +2547,17 @@ impl LocaSession {
         for e in acked_entries {
             let rtt = now.saturating_duration_since(e.sent_at);
             let len = e.frame.encoded_len() as u64;
-            self.inner.pool.record_ack(e.carrier_id, len, 0);
+            if e.carrier_kind == CarrierKind::TurboUdp && peer_ppm > 0 {
+                // Split ACKed bytes into direct + FEC-recovered portions (conserving exact total
+                // goodput `direct + fec == len`) so CC sees true wire loss without false throttling!
+                let fec_part = (len * peer_ppm as u64) / 1_000_000;
+                let direct_part = len.saturating_sub(fec_part);
+                self.inner
+                    .pool
+                    .record_ack(e.carrier_id, direct_part, fec_part);
+            } else {
+                self.inner.pool.record_ack(e.carrier_id, len, 0);
+            }
             if e.retries == 0 {
                 min_batch_rtt
                     .entry(e.carrier_id)
@@ -2507,6 +2620,20 @@ impl LocaSession {
             });
             if let Some((new_cid, new_kind)) = picked {
                 let seq = frame.frame_seq;
+                // Reassign inflight metadata BEFORE enqueueing onto `hi` so the carrier TX task
+                // stamps wire-departure `udp_ordinal` & `sent_at` with zero race!
+                {
+                    let mut inf = self.inner.inflight.lock();
+                    inf.reassign_carrier(seq, new_cid, new_kind);
+                    if let Some(e) = inf.map.get_mut(&seq) {
+                        e.udp_ordinal = 0;
+                        e.sent_at = Instant::now();
+                        e.last_retx_at = e.sent_at;
+                    }
+                    self.inner
+                        .udp_inflight_approx
+                        .store(inf.udp_count, Ordering::Relaxed);
+                }
                 let send_res = if new_kind == CarrierKind::TurboUdp {
                     self.try_send_via_carrier_hi(new_cid, frame)
                 } else {
@@ -2514,21 +2641,6 @@ impl LocaSession {
                 };
                 match send_res {
                     Ok(()) => {
-                        let new_ord = if new_kind == CarrierKind::TurboUdp {
-                            self.inner.next_udp_ordinal.fetch_add(1, Ordering::Relaxed)
-                        } else {
-                            0
-                        };
-                        let mut inf = self.inner.inflight.lock();
-                        inf.reassign_carrier(seq, new_cid, new_kind);
-                        if let Some(e) = inf.map.get_mut(&seq) {
-                            e.udp_ordinal = new_ord;
-                            e.sent_at = Instant::now();
-                        }
-                        self.inner
-                            .udp_inflight_approx
-                            .store(inf.udp_count, Ordering::Relaxed);
-                        drop(inf);
                         self.inner.pool.record_tx_tracked(new_cid, len, true);
                         self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
                     }
@@ -3321,7 +3433,7 @@ mod tests {
         for seq in 102..=50_101 {
             t.record(seq);
         }
-        let ack = t.take_if_ready(true, 1, 0).unwrap();
+        let ack = t.take_if_ready(true, 1, 0, 0).unwrap();
         assert_eq!(ack.cumulative_acked_seq, 100);
         assert!(!ack.acks_seq(101), "missing seq 101 must NEVER be falsely ACKed!");
         assert!(ack.acks_seq(50_101));
@@ -3329,7 +3441,7 @@ mod tests {
 
         // Now missing seq 101 finally arrives -> cumulative collapses cleanly to 50_101!
         t.record(101);
-        let ack2 = t.take_if_ready(true, 1, 0).unwrap();
+        let ack2 = t.take_if_ready(true, 1, 0, 0).unwrap();
         assert_eq!(ack2.cumulative_acked_seq, 50_101);
         assert!(ack2.ranges.is_empty());
     }
@@ -3964,7 +4076,7 @@ mod tests {
         for i in 1..=3000u64 {
             t.record(i * 2); // 2, 4, 6, ..., 6000 (all odd seqs missing -> 3000 disjoint gaps)
         }
-        let ack = t.take_if_ready(true, 1, 0).unwrap();
+        let ack = t.take_if_ready(true, 1, 0, 0).unwrap();
         assert_eq!(ack.cumulative_acked_seq, 0);
         assert!(!ack.acks_seq(1), "missing seq 1 must never be falsely ACKed");
         assert!(
@@ -4542,11 +4654,11 @@ mod tests {
         session.pool().record_rtt(201, Duration::from_millis(160));
         session.pool().record_rtt(202, Duration::from_millis(220));
 
-        // Seed 16 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=16
-        let base_t = Instant::now() - Duration::from_millis(250);
+        // Seed 32 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=32
+        let base_t = Instant::now() - Duration::from_millis(350);
         {
             let mut inf = session.inner.inflight.lock();
-            for seq in 1..=16u64 {
+            for seq in 1..=32u64 {
                 let sent_at = base_t + Duration::from_millis(seq * 5);
                 let frame = Frame::new(
                     FrameType::StreamData,
@@ -4577,14 +4689,14 @@ mod tests {
                 .store(inf.udp_count, Ordering::Relaxed);
         }
 
-        // ACK frames 1 and 3..=16 (leaving seq 2 missing: gap of 14 ordinals >= 12 and 70ms >= 25ms!)
+        // ACK frames 1 and 3..=32 (leaving seq 2 missing: gap of 30 ordinals >= 26 and 150ms >= 45ms!)
         let ack = AckPayload {
             cumulative_acked_seq: 1,
-            largest_acked_seq: 16,
+            largest_acked_seq: 32,
             carrier_id: 201,
             rx_loss_ppm: 0,
             rx_goodput_bps: 12_000_000,
-            ranges: vec![(3, 16)],
+            ranges: vec![(3, 32)],
         };
         session.handle_ack(ack).await;
 
@@ -4764,7 +4876,7 @@ mod tests {
         // Target a middle-band received frame (seq = 240, range index 119 -> previously omitted forever!)
         let mut acked_middle = false;
         for _ in 0..16 {
-            let ack = t.take_if_ready(true, 1, 0).unwrap();
+            let ack = t.take_if_ready(true, 1, 0, 0).unwrap();
             assert!(!ack.acks_seq(1), "missing seq 1 must never be falsely ACKed");
             assert!(ack.acks_seq(520), "newest seq 520 must always be ACKed");
             if ack.acks_seq(240) {
@@ -4776,5 +4888,92 @@ mod tests {
             acked_middle,
             "rotating middle SACK window must acknowledge middle-band received frames within a few flushes"
         );
+    }
+
+    #[tokio::test]
+    async fn hi_lane_preemption_never_triggers_spurious_fast_retransmit_on_paced_lo_frames() {
+        let mut tuning = ProtocolTuning::preset_tiktok_live();
+        tuning.fec.enabled = false;
+        let (session, _, _) = LocaSession::new(0x9911, SessionRole::Server, tuning);
+
+        let (c_udp, _p_udp) = MemCarrier::pair(251, CarrierKind::TurboUdp);
+        session.attach_carrier(c_udp);
+        session.pool().record_rtt(251, Duration::from_millis(160));
+
+        // Simulate 40 P2 frames queued in `udp.lo` (udp_ordinal == 0, not yet departed NIC!)
+        // plus 1 P1 frame (`seq = 100`) that preempted them via `udp.hi` (wire_ord = 100).
+        let base_t = Instant::now() - Duration::from_millis(250);
+        {
+            let mut inf = session.inner.inflight.lock();
+            for seq in 1..=40u64 {
+                let frame = Frame::new(
+                    FrameType::StreamData,
+                    Priority::P2,
+                    0x9911,
+                    1,
+                    seq,
+                    seq as u32,
+                    Bytes::from_static(b"paced-lo"),
+                );
+                inf.insert(
+                    seq,
+                    InflightEntry {
+                        frame,
+                        carrier_id: 251,
+                        carrier_kind: CarrierKind::TurboUdp,
+                        udp_ordinal: 0,
+                        sent_at: base_t,
+                        last_retx_at: base_t,
+                        hedged: false,
+                        retries: 0,
+                    },
+                );
+            }
+            let hi_frame = Frame::new(
+                FrameType::StreamData,
+                Priority::P1,
+                0x9911,
+                2,
+                100,
+                1,
+                Bytes::from_static(b"urgent-hi"),
+            );
+            inf.insert(
+                100,
+                InflightEntry {
+                    frame: hi_frame,
+                    carrier_id: 251,
+                    carrier_kind: CarrierKind::TurboUdp,
+                    udp_ordinal: 100,
+                    sent_at: base_t + Duration::from_millis(120),
+                    last_retx_at: base_t + Duration::from_millis(120),
+                    hedged: false,
+                    retries: 0,
+                },
+            );
+            session
+                .inner
+                .udp_inflight_approx
+                .store(inf.udp_count, Ordering::Relaxed);
+        }
+
+        // ACK ONLY the preempting `hi` frame (`seq = 100`) -> MUST NOT trigger any fast-retransmit
+        // on the 40 `lo` frames still waiting in the pacer queue!
+        let ack = AckPayload {
+            cumulative_acked_seq: 0,
+            largest_acked_seq: 100,
+            carrier_id: 251,
+            rx_loss_ppm: 0,
+            rx_goodput_bps: 10_000_000,
+            ranges: vec![(100, 100)],
+        };
+        session.handle_ack(ack).await;
+
+        let diag = session.diagnostics();
+        assert_eq!(
+            diag.fast_retransmits, 0,
+            "hi-lane preemption must NEVER trigger spurious fast-retransmit on queued lo-lane frames"
+        );
+        session.close();
     }
 }

@@ -604,8 +604,14 @@ impl SlidingWindowFecDecoder {
                     }
 
                     let num_unknowns = unknown_set.len();
-                    if num_unknowns < 2 || num_unknowns > 12 || comp_repairs.len() < num_unknowns {
+                    // Allow partial-rank banded components (`comp_repairs >= 2`, up to 32 unknowns):
+                    // Gauss-Jordan RREF solves every individually determined variable inside a
+                    // sliding-window chain even when a distant repair packet was also dropped!
+                    if num_unknowns < 2 || num_unknowns > 32 || comp_repairs.len() < 2 {
                         continue;
+                    }
+                    if comp_repairs.len() > 40 {
+                        comp_repairs.drain(0..comp_repairs.len() - 40);
                     }
 
                     let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(comp_repairs.len());
@@ -940,6 +946,64 @@ mod tests {
         assert!(
             rec_seqs.contains(&5) && rec_seqs.contains(&7),
             "solvable Lane 0 erasures (5, 7) must still recover even when Lane 1 has unsolvable burst; got {rec_seqs:?}"
+        );
+    }
+
+    #[test]
+    fn partial_rank_banded_rref_recovers_sustained_15pct_loss_stream() {
+        let mut enc = SlidingWindowFecEncoder::new(AdaptiveFecConfig::default());
+        let mut dec = SlidingWindowFecDecoder::new(512);
+        let mut repair_seq = 200_000;
+
+        let mut total_dropped = 0usize;
+        let mut total_recovered = 0usize;
+        let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_pct = || -> u64 {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (lcg >> 33) % 100
+        };
+
+        for seq in 1..=160u64 {
+            let data: Vec<u8> = (0..220).map(|i| ((i + seq as usize * 17) & 0xFF) as u8).collect();
+            let f = Frame::new(
+                FrameType::StreamData,
+                Priority::P2,
+                77,
+                3,
+                seq,
+                seq as u32,
+                Bytes::from(data),
+            );
+            let reps = enc
+                .on_source_frame(&f, 0.15, &mut || {
+                    repair_seq += 1;
+                    repair_seq
+                })
+                .unwrap();
+
+            // Simulate independent 15% wire loss on BOTH source frames AND repair frames
+            if next_pct() < 15 {
+                total_dropped += 1;
+            } else {
+                total_recovered += dec.on_source_frame(&f).unwrap().len();
+            }
+            for r in reps {
+                if next_pct() >= 15 {
+                    total_recovered += dec.on_repair_frame(&r).unwrap().len();
+                }
+            }
+        }
+        for r in enc.flush_staggered_repairs(std::time::Duration::ZERO) {
+            if next_pct() >= 15 {
+                total_recovered += dec.on_repair_frame(&r).unwrap().len();
+            }
+        }
+        assert!(total_dropped >= 15, "test must drop enough frames ({total_dropped})");
+        let rec_ratio = total_recovered as f64 / total_dropped as f64;
+        assert!(
+            rec_ratio >= 0.78,
+            "partial-rank banded RREF must recover >=78% of 15% random drops even with repair drops (recovered {total_recovered}/{total_dropped} = {:.1}%)",
+            rec_ratio * 100.0
         );
     }
 }

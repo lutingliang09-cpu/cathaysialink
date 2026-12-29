@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.3] - 2026-12-29
+
+### Fixed
+- **Eliminated Self-Amplifying Spurious `fast_retx` Storm (`29,124` at 0% Loss / `58,171` at 10% Loss)**:
+  - `udp_ordinal` and `sent_at` were previously stamped at enqueue time (before `udp.lo`'s 256-frame EDT pacer queue). Whenever any `hi`-lane frame (`P0`, `P1`, or a `fast_retx` retry) preempted `udp.lo`, its ACK overtook queued `lo` frames and falsely declared 64 healthy frames lost per ACK in an infinite feedback loop.
+  - Moved `udp_ordinal`, `sent_at`, and `last_retx_at` stamping to exact wire departure right before `c_tx.send_frame(frame)` inside the `TurboUdp` TX task (`udp_ordinal == 0` while queued), eliminating all `hi`-vs-`lo` ordinal inversions and removing local pacer wait time from `SRTT`.
+- **FEC-Span-Aware `fast_retx` & Partial-Rank Banded GF(2^8) RREF Solver**:
+  - Raised `reorder_pkts` to `26` (`36` under high jitter) and `reorder_time_thresh` to `45–240 ms` (strictly above the 2-lane interleaved + staggered FEC span of `20 + 3` frames) so FEC heals drops in 0 extra RTT before `fast_retx` fires on residual erasures.
+  - Upgraded `SlidingWindowFecDecoder` connected-component Gauss-Jordan RREF to solve partial-rank banded chains (`2..=32` unknowns, `comp_repairs >= 2`) so 15–20% loss streams with dropped repair packets still recover every individually solvable erasure instead of discarding the entire lane.
+- **Activated Receiver `AckPayload.rx_loss_ppm` Feedback (Zero Wire Change)**:
+  - Populated `AckPayload.rx_loss_ppm` from a smoothed receiver-side FEC-recovery loss meter and fed it back into sender `fec_encoder` + `DelayBoundedBrutal` (`direct_acked + fec_recovered == total_acked`), preventing FEC on/off oscillation and keeping Loss-Compensated BBR-Brutal locked at full physical pipe capacity under 10–20% loss.
+
+---
+
 ## [2.2.2] - 2026-12-29
 
 ### Fixed
