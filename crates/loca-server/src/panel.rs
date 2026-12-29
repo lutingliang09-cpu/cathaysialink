@@ -31,14 +31,21 @@ type HmacSha256 = Hmac<Sha256>;
 const PANEL_HTML: &str = include_str!("panel_ui.html");
 const COOKIE_NAME: &str = "locapanel_sess";
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LineLiveStats {
+    pub sessions: usize,
+    pub active_ips: usize,
+    pub ip_list: Vec<String>,
+}
+
 pub struct PanelSharedState {
     pub db: RwLock<PanelDb>,
     pub db_path: PathBuf,
     pub orchestrator: Arc<Orchestrator>,
     /// Callback/signal triggered when line membership, status, or global settings change.
     pub reload_notify: Arc<Notify>,
-    /// Live active LocaProto session count per line_id (populated by server runtime).
-    pub live_sessions_fn: Arc<dyn Fn() -> HashMap<String, usize> + Send + Sync>,
+    /// Live active LocaProto session & distinct-IP stats per line_id (populated by server runtime).
+    pub live_sessions_fn: Arc<dyn Fn() -> HashMap<String, LineLiveStats> + Send + Sync>,
     /// Kick all active LocaProto sessions for a given `line_id` (on disable/expiry/delete).
     pub kick_line_fn: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -95,6 +102,19 @@ fn extract_authed_user(headers: &HeaderMap, secret: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn sanitize_domain_rules(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
+        .collect()
 }
 
 fn require_auth(headers: &HeaderMap, state: &PanelSharedState) -> Result<String, StatusCode> {
@@ -278,7 +298,7 @@ async fn api_overview(
     require_auth(&headers, &state)?;
     let now = unix_now_secs();
     let live_map = (state.live_sessions_fn)();
-    let active_loca_sessions: usize = live_map.values().sum();
+    let active_loca_sessions: usize = live_map.values().map(|s| s.sessions).sum();
     let db = state.db.read();
     let total_lines = db.lines.len();
     let mut active_lines = 0;
@@ -325,6 +345,8 @@ struct LineView {
     status: String,
     remaining_days: Option<i64>,
     live_sessions: usize,
+    active_ips: usize,
+    active_ip_list: Vec<String>,
     desktop_sub_url: String,
     shadowrocket_sub_url: String,
 }
@@ -340,13 +362,18 @@ async fn api_list_lines(
     let list = db
         .lines
         .iter()
-        .map(|l| LineView {
-            line: l.clone(),
-            status: l.status_label(now).into(),
-            remaining_days: l.remaining_days(now),
-            live_sessions: live_map.get(&l.id).copied().unwrap_or(0),
-            desktop_sub_url: db.build_desktop_sub_url(l),
-            shadowrocket_sub_url: db.build_shadowrocket_sub_url(l),
+        .map(|l| {
+            let live = live_map.get(&l.id).cloned().unwrap_or_default();
+            LineView {
+                line: l.clone(),
+                status: l.status_label(now).into(),
+                remaining_days: l.remaining_days(now),
+                live_sessions: live.sessions,
+                active_ips: live.active_ips,
+                active_ip_list: live.ip_list,
+                desktop_sub_url: db.build_desktop_sub_url(l),
+                shadowrocket_sub_url: db.build_shadowrocket_sub_url(l),
+            }
         })
         .collect();
     Ok(Json(list))
@@ -361,6 +388,10 @@ struct UpsertLineReq {
     expires_at: Option<u64>,
     quota_bytes: Option<u64>,
     outbound: UpstreamProxyConfig,
+    group_name: Option<String>,
+    max_devices: Option<u32>,
+    blocked_domains: Option<Vec<String>>,
+    direct_domains: Option<Vec<String>>,
     note: Option<String>,
 }
 
@@ -381,6 +412,18 @@ async fn api_create_line(
     );
     if let Some(en) = req.enabled {
         line.enabled = en;
+    }
+    if let Some(g) = req.group_name {
+        line.group_name = g.trim().to_string();
+    }
+    if let Some(md) = req.max_devices {
+        line.max_devices = md;
+    }
+    if let Some(bd) = req.blocked_domains {
+        line.blocked_domains = sanitize_domain_rules(bd);
+    }
+    if let Some(dd) = req.direct_domains {
+        line.direct_domains = sanitize_domain_rules(dd);
     }
     let id = line.id.clone();
     {
@@ -424,6 +467,18 @@ async fn api_update_line(
             line.quota_bytes = q;
         }
         line.outbound = req.outbound;
+        if let Some(g) = req.group_name {
+            line.group_name = g.trim().to_string();
+        }
+        if let Some(md) = req.max_devices {
+            line.max_devices = md;
+        }
+        if let Some(bd) = req.blocked_domains {
+            line.blocked_domains = sanitize_domain_rules(bd);
+        }
+        if let Some(dd) = req.direct_domains {
+            line.direct_domains = sanitize_domain_rules(dd);
+        }
         if let Some(n) = req.note {
             line.note = n;
         }
@@ -577,6 +632,10 @@ struct UpdateSettingsReq {
     hy2_hop_range: Option<Option<(u16, u16)>>,
     hy2_sni: Option<String>,
     min_client_version: Option<String>,
+    asymmetric_control_endpoint: Option<String>,
+    vless_uplink_host: Option<String>,
+    /// `Some(0)` explicitly clears the custom uplink port back to default (`None`).
+    vless_uplink_port: Option<u16>,
 }
 
 async fn api_update_settings(
@@ -654,6 +713,25 @@ async fn api_update_settings(
             } else {
                 Some(trimmed.to_string())
             };
+        }
+        if let Some(ctrl_ep) = req.asymmetric_control_endpoint {
+            let trimmed = ctrl_ep.trim();
+            db.server.asymmetric_control_endpoint = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(up_host) = req.vless_uplink_host {
+            let trimmed = up_host.trim();
+            db.server.vless_uplink_host = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(up_port) = req.vless_uplink_port {
+            db.server.vless_uplink_port = (up_port > 0).then_some(up_port);
         }
         state.orchestrator.ensure_crypto_materials(&mut db);
         db.save_atomic(&state.db_path)

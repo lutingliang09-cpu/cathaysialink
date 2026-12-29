@@ -165,6 +165,7 @@ pub enum TenantStatus {
     Expired = 2,
     QuotaExceeded = 3,
     Disabled = 4,
+    DeviceLimitExceeded = 5,
 }
 
 impl TenantStatus {
@@ -174,6 +175,7 @@ impl TenantStatus {
             2 => Some(Self::Expired),
             3 => Some(Self::QuotaExceeded),
             4 => Some(Self::Disabled),
+            5 => Some(Self::DeviceLimitExceeded),
             _ => None,
         }
     }
@@ -184,6 +186,7 @@ impl TenantStatus {
             Self::Expired => "线路已到期，请联系管理员续费",
             Self::QuotaExceeded => "线路流量已耗尽，请联系管理员扩容",
             Self::Disabled => "线路已被管理员停用",
+            Self::DeviceLimitExceeded => "同时在线设备数已达上限，请断开其他设备或联系管理员扩容",
         }
     }
 }

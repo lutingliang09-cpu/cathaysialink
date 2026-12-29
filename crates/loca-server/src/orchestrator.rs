@@ -592,6 +592,47 @@ pub fn build_xray_config_json(db: &PanelDb) -> serde_json::Value {
     ];
 
     for line in &active {
+        let user_id = format!("line:{}", line.id);
+        let fmt_xray_domains = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .filter_map(|raw| {
+                    let s = raw.trim().to_ascii_lowercase();
+                    if s.is_empty() {
+                        return None;
+                    }
+                    if s.starts_with("domain:")
+                        || s.starts_with("full:")
+                        || s.starts_with("keyword:")
+                        || s.starts_with("geosite:")
+                        || s.starts_with("regexp:")
+                    {
+                        Some(s)
+                    } else {
+                        Some(format!("domain:{}", s.trim_start_matches('.')))
+                    }
+                })
+                .collect()
+        };
+
+        let blocked = fmt_xray_domains(&line.blocked_domains);
+        if !blocked.is_empty() {
+            rules.push(serde_json::json!({
+                "type": "field",
+                "user": [user_id],
+                "domain": blocked,
+                "outboundTag": "blocked"
+            }));
+        }
+        let directs = fmt_xray_domains(&line.direct_domains);
+        if !directs.is_empty() {
+            rules.push(serde_json::json!({
+                "type": "field",
+                "user": [user_id],
+                "domain": directs,
+                "outboundTag": "direct"
+            }));
+        }
+
         if line.outbound.enabled && !line.outbound.host.is_empty() {
             let tag = format!("out_{}", line.id);
             let proto = if line.outbound.protocol.eq_ignore_ascii_case("http")
@@ -617,7 +658,7 @@ pub fn build_xray_config_json(db: &PanelDb) -> serde_json::Value {
             }));
             rules.push(serde_json::json!({
                 "type": "field",
-                "user": [format!("line:{}", line.id)],
+                "user": [user_id],
                 "outboundTag": tag
             }));
         }
@@ -723,8 +764,64 @@ pub fn build_hysteria2_yaml(db: &PanelDb, cert_path: &Path, key_path: &Path) -> 
     y.push_str("  - name: direct\n");
     y.push_str("    type: direct\n");
 
-    let mut user_rules = Vec::new();
+    let mut acl_rules: Vec<(String, String)> = Vec::new();
     for line in &active {
+        let esc_expr_str = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let esc_lid = esc_expr_str(&line.id);
+        let build_hy2_host_expr = |rules: &[String]| -> Option<String> {
+            let parts: Vec<String> = rules
+                .iter()
+                .filter_map(|raw| {
+                    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+                    let r = cleaned.trim().to_ascii_lowercase();
+                    if r.is_empty() || r.starts_with("geosite:") || r.starts_with("regexp:") {
+                        return None;
+                    }
+                    if let Some(exact) = r.strip_prefix("full:") {
+                        let e = esc_expr_str(exact.trim_end_matches('.'));
+                        (!e.is_empty()).then(|| format!("dst.host == \"{e}\""))
+                    } else if let Some(kw) = r.strip_prefix("keyword:") {
+                        let e = esc_expr_str(kw);
+                        (!e.is_empty()).then(|| format!("dst.host contains \"{e}\""))
+                    } else {
+                        let d = r
+                            .strip_prefix("domain:")
+                            .unwrap_or(&r)
+                            .trim_start_matches('.')
+                            .trim_end_matches('.');
+                        let e = esc_expr_str(d);
+                        (!e.is_empty()).then(|| {
+                            format!("(dst.host == \"{e}\" || dst.host endsWith \".{e}\")")
+                        })
+                    }
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" || "))
+            }
+        };
+
+        if let Some(expr) = build_hy2_host_expr(&line.blocked_domains) {
+            acl_rules.push((
+                "reject".into(),
+                format!("auth.id == \"{esc_lid}\" && ({expr})"),
+            ));
+        }
+        if let Some(expr) = build_hy2_host_expr(&line.direct_domains) {
+            acl_rules.push((
+                "direct".into(),
+                format!("auth.id == \"{esc_lid}\" && ({expr})"),
+            ));
+        }
+
         if line.outbound.enabled && !line.outbound.host.is_empty() {
             let out_name = format!("out_{}", line.id);
             if line.outbound.protocol.eq_ignore_ascii_case("http")
@@ -756,16 +853,16 @@ pub fn build_hysteria2_yaml(db: &PanelDb, cert_path: &Path, key_path: &Path) -> 
                     ));
                 }
             }
-            user_rules.push((line.id.clone(), out_name));
+            acl_rules.push((out_name, format!("auth.id == \"{esc_lid}\"")));
         }
     }
 
-    if !user_rules.is_empty() {
+    if !acl_rules.is_empty() {
         y.push_str("\nacl:\n");
         y.push_str("  rules:\n");
-        for (lid, out_name) in &user_rules {
+        for (out_name, expr) in &acl_rules {
             y.push_str(&format!("    - outbound: {out_name}\n"));
-            y.push_str(&format!("      match: auth.id == \"{}\"\n", lid));
+            y.push_str(&format!("      match: {}\n", yaml_quote(expr)));
         }
         y.push_str("    - outbound: direct\n");
     }
@@ -986,5 +1083,74 @@ mod tests {
         assert!(hy2_yaml.contains("type: socks5"));
         assert!(hy2_yaml.contains("auth.id =="));
         assert!(hy2_yaml.contains("trafficStats:"));
+    }
+
+    #[test]
+    fn xray_and_hy2_configs_emit_per_line_blocked_and_direct_domain_rules() {
+        let (mut db, _) = PanelDb::init_default("198.51.100.10".into());
+        db.server.vless_private_key = "test-priv".into();
+        db.server.vless_public_key = "test-pub".into();
+        let mut line = CountryLine::new(
+            "德区企业线".into(),
+            "🇩🇪".into(),
+            "DE".into(),
+            None,
+            0,
+            UpstreamProxyConfig {
+                enabled: true,
+                protocol: "socks5".into(),
+                host: "10.0.0.2".into(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            String::new(),
+        );
+        line.group_name = "研发组".into();
+        line.max_devices = 5;
+        line.blocked_domains = vec!["ads.example.com".into(), "keyword:tracker".into()];
+        line.direct_domains = vec!["full:speed.test".into()];
+        let lid = line.id.clone();
+        db.lines.push(line);
+
+        let xray_cfg = build_xray_config_json(&db);
+        let rules = xray_cfg["routing"]["rules"].as_array().unwrap();
+        let user_tag = format!("line:{lid}");
+        let idx_blocked = rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "blocked"
+                    && r["user"]
+                        .as_array()
+                        .map(|a| a.iter().any(|u| u == &user_tag))
+                        .unwrap_or(false)
+            })
+            .expect("per-line blocked rule in Xray");
+        let idx_direct = rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["user"]
+                        .as_array()
+                        .map(|a| a.iter().any(|u| u == &user_tag))
+                        .unwrap_or(false)
+            })
+            .expect("per-line direct rule in Xray");
+        let idx_res = rules
+            .iter()
+            .position(|r| r["outboundTag"] == format!("out_{lid}"))
+            .expect("per-line residential rule in Xray");
+        assert!(idx_blocked < idx_res && idx_direct < idx_res);
+
+        let hy2_yaml = build_hysteria2_yaml(&db, Path::new("/tmp/c.pem"), Path::new("/tmp/k.pem"));
+        let p_rej = hy2_yaml.find("- outbound: reject").expect("hy2 reject rule");
+        let p_dir = hy2_yaml.find("- outbound: direct").expect("hy2 direct rule");
+        let p_out = hy2_yaml
+            .find(&format!("- outbound: out_{lid}"))
+            .expect("hy2 residential outbound rule");
+        assert!(p_rej < p_out && p_dir < p_out);
+        assert!(hy2_yaml.contains(r#"dst.host endsWith \".ads.example.com\""#));
+        assert!(hy2_yaml.contains(r#"dst.host contains \"tracker\""#));
+        assert!(hy2_yaml.contains(r#"dst.host == \"speed.test\""#));
     }
 }

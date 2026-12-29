@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Notify};
 
-use crate::carrier::{Carrier, CarrierKind, CarrierMetrics};
+use crate::carrier::{Carrier, CarrierKind, CarrierMetrics, CarrierRole};
 use crate::config::{EngineMode, ProtocolTuning};
 use crate::error::{ProtoError, Result};
 use crate::fec::{SlidingWindowFecDecoder, SlidingWindowFecEncoder};
@@ -625,6 +625,26 @@ impl LocaSession {
             self.inner.ctrl_reliable_queue.lock().push_back(f);
             self.inner.tx_notify.notify_one();
         }
+    }
+
+    /// Announce a carrier's asymmetric routing role (`ControlUplinkOnly` / `BulkDownlinkOnly`)
+    /// directly onto `carrier_id` so the remote server aligns its scheduler immediately.
+    pub fn announce_carrier_role(&self, carrier_id: u32, role: CarrierRole) {
+        self.inner.pool.set_carrier_role(carrier_id, role);
+        let ctrl = SessionCtrlPayload {
+            engine_mode: 0xFF, // sentinel: role-only update, do not overwrite engine_mode
+            carrier_role: role.to_u8(),
+        };
+        let f = Frame::new(
+            FrameType::SessionCtrl,
+            Priority::P0,
+            self.inner.session_id,
+            0,
+            0,
+            0,
+            ctrl.encode(),
+        );
+        self.send_control_frame_fast(carrier_id, f);
     }
 
     /// Make-Before-Break warm-up helper: probes a newly attached carrier with an immediate Ping,
@@ -2034,10 +2054,20 @@ impl LocaSession {
             }
             FrameType::SessionCtrl => {
                 if let Ok(ctrl) = SessionCtrlPayload::decode(frame.payload) {
-                    if self.inner.role == SessionRole::Server {
+                    if self.inner.role == SessionRole::Server && ctrl.engine_mode != 0xFF {
                         let mode = EngineMode::from_u8(ctrl.engine_mode);
                         self.inner.tuning.lock().engine_mode = mode;
                         self.inner.pool.set_mode(mode);
+                    }
+                    if ctrl.carrier_role != 0 {
+                        let role = CarrierRole::from_u8(ctrl.carrier_role);
+                        self.inner.pool.set_carrier_role(carrier_id, role);
+                        tracing::info!(
+                            session_id = self.inner.session_id,
+                            carrier_id,
+                            role = ?role,
+                            "Peer announced asymmetric carrier role"
+                        );
                     }
                 }
             }
@@ -4073,6 +4103,94 @@ mod tests {
             .expect("reading initial + overflow data timed out")
             .unwrap();
         assert_eq!(received, init_payload);
+
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn asymmetric_control_carrier_isolates_p2_and_survives_control_drop() {
+        let (client, _, _) = LocaSession::new(
+            0x7201,
+            SessionRole::Client,
+            ProtocolTuning::preset_pure_tcp_stealth(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x7201,
+            SessionRole::Server,
+            ProtocolTuning::preset_pure_tcp_stealth(),
+        );
+
+        let (ctrl_c, ctrl_s) = MemCarrier::pair(99, CarrierKind::StealthTcp);
+        let (bulk1_c, bulk1_s) = MemCarrier::pair(1, CarrierKind::StealthTcp);
+        let (bulk2_c, bulk2_s) = MemCarrier::pair(2, CarrierKind::StealthTcp);
+        client.attach_carrier(ctrl_c);
+        server.attach_carrier(ctrl_s);
+        client.attach_carrier(bulk1_c);
+        server.attach_carrier(bulk1_s);
+        client.attach_carrier(bulk2_c);
+        server.attach_carrier(bulk2_s);
+
+        // Announce asymmetric ControlUplinkOnly role over the wire to the server
+        client.announce_carrier_role(99, CarrierRole::ControlUplinkOnly);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Verify server dynamically updated carrier 99's role via SessionCtrl
+        let srv_snap = server.pool().snapshot();
+        let srv_ctrl = srv_snap.carriers.iter().find(|c| c.id == 99).unwrap();
+        assert_eq!(
+            srv_ctrl.role,
+            CarrierRole::ControlUplinkOnly,
+            "server must update carrier role via SessionCtrl wire announcement"
+        );
+
+        // Verify scheduler strictly blocks P2 on ControlUplinkOnly while routing P0/ACKs through it
+        let p0_pick = client.pool().pick_carrier(Priority::P0, 128, None).unwrap();
+        assert_eq!(p0_pick.0, 99, "P0 must prefer ControlUplinkOnly carrier");
+        let ack_pick = client.pool().best_ack_carrier().unwrap();
+        assert_eq!(ack_pick.0, 99, "ACKs must prefer ControlUplinkOnly carrier");
+        for _ in 0..8 {
+            let p2_pick = server.pool().pick_carrier(Priority::P2, 1200, None).unwrap();
+            assert_ne!(
+                p2_pick.0, 99,
+                "Server P2 bulk downlink must NEVER spill onto ControlUplinkOnly carrier"
+            );
+        }
+
+        // Stream 1.5 MiB server->client downlink (1 MiB P1 + 512 KiB P2), then kill CN2 control
+        // carrier mid-stream and stream another 512 KiB -> zero-disconnect automatic fallback!
+        let mut s_cli = client
+            .open_tcp_stream(TargetAddr::Domain("media.example.com".into(), 443))
+            .await
+            .unwrap();
+        let mut s_srv = tokio::time::timeout(Duration::from_secs(3), inc_streams.recv())
+            .await
+            .expect("incoming stream timed out")
+            .unwrap()
+            .stream;
+
+        let part1 = vec![0x5Au8; 1536 * 1024];
+        let part2 = vec![0xA5u8; 512 * 1024];
+        let p1_clone = part1.clone();
+        let p2_clone = part2.clone();
+        let client_for_kill = client.clone();
+        let writer = tokio::spawn(async move {
+            s_srv.write_all(&p1_clone).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client_for_kill.kill_carrier(99);
+            s_srv.write_all(&p2_clone).await.unwrap();
+            s_srv.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::with_capacity(part1.len() + part2.len());
+        tokio::time::timeout(Duration::from_secs(6), s_cli.read_to_end(&mut got))
+            .await
+            .expect("asymmetric split + fallback transfer timed out")
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(got.len(), part1.len() + part2.len());
+        assert!(got[..part1.len()].iter().all(|&b| b == 0x5A));
+        assert!(got[part1.len()..].iter().all(|&b| b == 0xA5));
 
         client.close();
         server.close();

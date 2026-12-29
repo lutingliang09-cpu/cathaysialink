@@ -365,42 +365,72 @@
         <h2 style="font-size:17px;">区域专线（独立到期 · 统一流量计费 · 独立出站隔离）</h2>
         <button class="btn btn-primary" onclick="openLineModal(null)">➕ 新建线路</button>
       </div>
+      <div id="groupFilterBar" class="preset-chips" style="margin-bottom:12px;"></div>
       <div class="lines-grid" id="linesGrid"></div>
     </div>
 
     <!-- Tab 2: Settings -->
     <div id="tabSettings" class="hidden">
       <div class="settings-card">
-        <h3>🌐 公网地址、伪装与 CYL-Proto v1.3 主通道</h3>
+        <h3>🌐 公网地址、伪装与 CYL-Proto v2 主通道</h3>
         <div class="row2">
           <div class="field"><label>VPS 公网 IP / 域名</label><input id="setPublicHost" /></div>
-          <div class="field"><label>节点名称前缀（对员工掩码显示）</label><input id="setNodeName" /></div>
+          <div class="field"><label>节点名称前缀（对客户端掩码显示）</label><input id="setNodeName" /></div>
         </div>
         <div class="row3">
           <div class="field">
             <label>伪装模式</label>
             <select id="setCamoMode">
-              <option value="borrow_decoy">免域名借壳 (默认，BorrowDecoy)</option>
-              <option value="own_cert">自有域名真证书 (Cloudflare/ACME PEM)</option>
+              <option value="own_cert">自有域名真证书（推荐 · ACME / CA PEM）</option>
+              <option value="borrow_decoy">无域名借壳（纯 IP 回退，BorrowDecoy）</option>
             </select>
           </div>
           <div class="field"><label>借壳目标站 (Decoy SNI)</label><input id="setDecoyHost" /></div>
           <div class="field"><label>目标带宽上限 (Mbps)</label><input id="setBw" type="number" /></div>
         </div>
         <div class="row3">
-          <div class="field"><label>自有域名（OwnCert 选填）</label><input id="setDomain" /></div>
+          <div class="field"><label>自有域名（OwnCert）</label><input id="setDomain" /></div>
           <div class="field"><label>证书 fullchain.pem 路径</label><input id="setCertPath" /></div>
           <div class="field"><label>私钥 privkey.pem 路径</label><input id="setKeyPath" /></div>
         </div>
         <div class="row3">
           <div class="field"><label>CYL-Proto UDP 端口跳跃区间 (如 30000-39999)</label><input id="setLocaHop" /></div>
-          <div class="field"><label>自定义订阅外部 URL 前缀（选填，留空自动用公网IP）</label><input id="setSubBase" placeholder="例如 https://sub.yourdomain.com:20530" /></div>
-          <div class="field"><label>强制桌面端最低版本（选填，留空跟随 GitHub）</label><input id="setMinClientVer" placeholder="例如 2.1.0（低于此版本将强制更新）" /></div>
+          <div class="field">
+            <label>UDP 传输层混淆（抹除明文 QUIC 特征）</label>
+            <select id="setUdpObfs"><option value="true">开启（推荐）</option><option value="false">关闭</option></select>
+          </div>
+          <div class="field"><label>自定义订阅外部 URL 前缀（选填）</label><input id="setSubBase" placeholder="例如 https://sub.yourdomain.com:20530" /></div>
+        </div>
+        <div class="row2">
+          <div class="field"><label>强制桌面端最低版本（选填，留空跟随 GitHub）</label><input id="setMinClientVer" placeholder="例如 2.1.0" /></div>
+          <div></div>
         </div>
       </div>
 
       <div class="settings-card">
-        <h3>📱 回家手机双协议编排（VLESS+XHTTP+REALITY & Hysteria2 端口跳跃）</h3>
+        <h3>🔀 双机上下行分离（精品 CN2 / 9929 上行控制 + 本机大流量下行）</h3>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+          留空即保持单机模式。填入低丢包精品中转机后，控制信令与上行（约 2%~5% 流量）走精品路由，95%+ 下行视频与数据直出本机。
+        </div>
+        <div class="row3">
+          <div class="field">
+            <label>CYL v2 控制上行端点（host:port，选填）</label>
+            <input id="setCtrlEndpoint" placeholder="如 cn2.example.com:443" />
+          </div>
+          <div class="field">
+            <label>VLESS XHTTP 上行中转主机（Shadowrocket/Happ）</label>
+            <input id="setVlessUpHost" placeholder="如 cn2.example.com" />
+          </div>
+          <div class="field">
+            <label>VLESS 上行端口（留空同本机 VLESS 端口）</label>
+            <input id="setVlessUpPort" type="number" placeholder="8443" />
+          </div>
+        </div>
+        <div id="relayCmdPreview" class="share-url" style="margin-top:4px;font-size:11.5px;color:#93c5fd;"></div>
+      </div>
+
+      <div class="settings-card">
+        <h3>📱 移动端双协议编排（VLESS+XHTTP+REALITY & Hysteria2 端口跳跃）</h3>
         <div class="row3">
           <div class="field">
             <label>启用 VLESS+XHTTP+REALITY (Xray)</label>
@@ -512,6 +542,16 @@
       <div id="draftTestMsg" style="font-size:12px;margin-top:2px;"></div>
     </div>
 
+    <div class="row2" style="margin-top:8px;">
+      <div class="field"><label>租户 / 团队分组（选填）</label><input id="fGroup" placeholder="如：华东组 / 默认分组" /></div>
+      <div class="field"><label>最大同时在线 IP / 设备数（0 = 不限）</label><input id="fMaxDevices" type="number" min="0" value="0" /></div>
+    </div>
+
+    <div class="row2">
+      <div class="field"><label>线路屏蔽域名（每行一条，支持 domain:/full:/keyword:）</label><textarea id="fBlockedDomains" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px;font-family:monospace;font-size:12px;" placeholder="如 ads.example.com"></textarea></div>
+      <div class="field"><label>线路直出域名（每行一条，绕过住宅代理走 VPS 直出）</label><textarea id="fDirectDomains" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px;font-family:monospace;font-size:12px;" placeholder="如 speedtest.net"></textarea></div>
+    </div>
+
     <div class="field"><label>备注（如负责团队/节点分组）</label><input id="fNote" placeholder="如：德区默认出口 / 独立住宅分组" /></div>
 
     <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;">
@@ -580,6 +620,7 @@ const BASE = "__PANEL_BASE__";
 const API = BASE + "/api";
 let allLines = [];
 let editingLineId = null;
+let selectedGroup = "__ALL__";
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -685,7 +726,7 @@ function renderOverview(ov) {
   document.getElementById('kpiSyncErr').textContent = ov.engines.last_sync_error || "三核协同运行正常";
 
   const pills = [];
-  pills.push(`<span class="badge badge-green">⚡ CYL-Proto v1.3 · TCP/UDP :${ov.loca_tcp_port}</span>`);
+  pills.push(`<span class="badge badge-green">⚡ CYL-Proto v2 · TCP/UDP :${ov.loca_tcp_port}</span>`);
   if (ov.engines.xray_running) {
     pills.push(`<span class="badge badge-green">🛡️ Xray VLESS+XHTTP+REALITY · TCP :${ov.vless_port}</span>`);
   } else {
@@ -699,13 +740,45 @@ function renderOverview(ov) {
   document.getElementById('enginePills').innerHTML = pills.join('');
 }
 
+function selectGroupFilter(g) {
+  selectedGroup = g;
+  renderLines(allLines);
+}
+
 function renderLines(lines) {
+  const bar = document.getElementById('groupFilterBar');
+  const groups = Array.from(new Set(lines.map(l => (l.group_name || '').trim()).filter(Boolean)));
+  if (groups.length > 0) {
+    const chips = [
+      `<button class="chip ${selectedGroup === '__ALL__' ? 'btn-primary' : ''}" data-group="__ALL__">全部 (${lines.length})</button>`,
+      ...groups.map(g => {
+        const cnt = lines.filter(l => (l.group_name || '').trim() === g).length;
+        return `<button class="chip ${selectedGroup === g ? 'btn-primary' : ''}" data-group="${esc(g)}">${esc(g)} (${cnt})</button>`;
+      })
+    ];
+    bar.innerHTML = chips.join('');
+    bar.onclick = (e) => {
+      const btn = e.target.closest('button[data-group]');
+      if (btn) selectGroupFilter(btn.dataset.group);
+    };
+    bar.classList.remove('hidden');
+  } else {
+    selectedGroup = '__ALL__';
+    bar.innerHTML = '';
+    bar.onclick = null;
+    bar.classList.add('hidden');
+  }
+
+  const filtered = selectedGroup === '__ALL__'
+    ? lines
+    : lines.filter(l => (l.group_name || '').trim() === selectedGroup);
+
   const grid = document.getElementById('linesGrid');
-  if (!lines.length) {
-    grid.innerHTML = `<div style="color:var(--muted);padding:30px;">暂无国家线路，点击右上角「新建国家线路」开始配置（如沙特、迪拜、摩洛哥）。</div>`;
+  if (!filtered.length) {
+    grid.innerHTML = `<div style="color:var(--muted);padding:30px;">暂无符合条件的线路，点击右上角「新建线路」开始配置。</div>`;
     return;
   }
-  grid.innerHTML = lines.map(l => {
+  grid.innerHTML = filtered.map(l => {
     const used = (l.used_up_bytes || 0) + (l.used_down_bytes || 0);
     const pct = l.quota_bytes > 0 ? Math.min(100, (used / l.quota_bytes) * 100) : 0;
     const stMap = {
@@ -721,6 +794,8 @@ function renderLines(lines) {
     const outDesc = l.outbound && l.outbound.enabled && l.outbound.host
       ? `${l.outbound.protocol.toUpperCase()}://${l.outbound.host}:${l.outbound.port}`
       : 'VPS 直出 (未绑定住宅代理)';
+    const devStr = l.max_devices > 0 ? `${l.active_ips || 0}/${l.max_devices} IP` : `${l.active_ips || 0} IP`;
+    const ruleCnt = (l.blocked_domains?.length || 0) + (l.direct_domains?.length || 0);
 
     return `
       <div class="line-card ${cardCls}">
@@ -728,8 +803,8 @@ function renderLines(lines) {
           <div class="line-title">
             <div class="line-flag">${l.flag || '🌐'}</div>
             <div>
-              <div class="line-name">${esc(l.name)} <span style="font-size:11px;color:var(--muted);font-weight:500;">${esc(l.country_code)} · ${esc(l.id)}</span></div>
-              <div class="line-meta">到期: <strong style="color:${soon ? '#fbbf24' : 'var(--text)'}">${expStr}</strong> · 在线会话: ${l.live_sessions}</div>
+              <div class="line-name">${esc(l.name)} ${l.group_name ? `<span class="badge badge-blue" style="font-size:10px;padding:1px 6px;">${esc(l.group_name)}</span>` : ''} <span style="font-size:11px;color:var(--muted);font-weight:500;">${esc(l.country_code)} · ${esc(l.id)}</span></div>
+              <div class="line-meta">到期: <strong style="color:${soon ? '#fbbf24' : 'var(--text)'}">${expStr}</strong> · 会话: ${l.live_sessions} · 设备: ${devStr}${ruleCnt > 0 ? ` · 规则: ${ruleCnt}` : ''}</div>
             </div>
           </div>
           <span class="badge ${bCls}">${bTxt}</span>
@@ -797,6 +872,10 @@ function openLineModal(id) {
     document.getElementById('fOutPort').value = 1080;
     document.getElementById('fOutUser').value = '';
     document.getElementById('fOutPass').value = '';
+    document.getElementById('fGroup').value = '';
+    document.getElementById('fMaxDevices').value = 0;
+    document.getElementById('fBlockedDomains').value = '';
+    document.getElementById('fDirectDomains').value = '';
     document.getElementById('fNote').value = '';
   } else {
     const l = allLines.find(x => x.id === id);
@@ -813,6 +892,10 @@ function openLineModal(id) {
     document.getElementById('fOutPort').value = l.outbound?.port || 1080;
     document.getElementById('fOutUser').value = l.outbound?.username || '';
     document.getElementById('fOutPass').value = l.outbound?.password || '';
+    document.getElementById('fGroup').value = l.group_name || '';
+    document.getElementById('fMaxDevices').value = l.max_devices || 0;
+    document.getElementById('fBlockedDomains').value = (l.blocked_domains || []).join('\n');
+    document.getElementById('fDirectDomains').value = (l.direct_domains || []).join('\n');
     document.getElementById('fNote').value = l.note || '';
   }
   toggleOutFields();
@@ -871,6 +954,7 @@ async function saveLine() {
   const expStr = document.getElementById('fExpireDate').value;
   const expires_at = expStr ? Math.floor(new Date(expStr + 'T23:59:59Z').getTime() / 1000) : null;
   const quotaGb = parseFloat(document.getElementById('fQuotaGb').value) || 0;
+  const parseLines = (txt) => txt.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const payload = {
     name,
     flag: document.getElementById('fFlag').value.trim() || '🌐',
@@ -878,6 +962,10 @@ async function saveLine() {
     expires_at,
     quota_bytes: Math.floor(quotaGb * 1024 * 1024 * 1024),
     outbound: readOutboundDraft(),
+    group_name: document.getElementById('fGroup').value.trim(),
+    max_devices: Math.max(0, parseInt(document.getElementById('fMaxDevices').value, 10) || 0),
+    blocked_domains: parseLines(document.getElementById('fBlockedDomains').value),
+    direct_domains: parseLines(document.getElementById('fDirectDomains').value),
     note: document.getElementById('fNote').value.trim()
   };
   try {
@@ -973,14 +1061,18 @@ async function loadSettings() {
   document.getElementById('setPublicHost').value = s.public_host || '';
   document.getElementById('setSubBase').value = s.sub_base_url || '';
   document.getElementById('setNodeName').value = s.server.node_name || '';
-  document.getElementById('setCamoMode').value = s.server.camo_mode || 'borrow_decoy';
+  document.getElementById('setCamoMode').value = s.server.camo_mode || 'own_cert';
   document.getElementById('setDecoyHost').value = s.server.decoy_host || '';
   document.getElementById('setBw').value = s.server.target_bandwidth_mbps || 200;
   document.getElementById('setDomain').value = s.server.domain || '';
   document.getElementById('setCertPath').value = s.server.cert_path || '';
   document.getElementById('setKeyPath').value = s.server.key_path || '';
   document.getElementById('setLocaHop').value = fmtRange(s.server.loca_udp_hop_range);
+  document.getElementById('setUdpObfs').value = String(s.server.udp_obfs_enabled !== false);
   document.getElementById('setMinClientVer').value = s.server.min_client_version || '';
+  document.getElementById('setCtrlEndpoint').value = s.server.asymmetric_control_endpoint || '';
+  document.getElementById('setVlessUpHost').value = s.server.vless_uplink_host || '';
+  document.getElementById('setVlessUpPort').value = s.server.vless_uplink_port || '';
   document.getElementById('setVlessEn').value = String(s.server.vless_enabled);
   document.getElementById('setVlessPort').value = s.server.vless_port;
   document.getElementById('setVlessSni').value = s.server.vless_sni;
@@ -988,9 +1080,13 @@ async function loadSettings() {
   document.getElementById('setHy2Port').value = s.server.hy2_port;
   document.getElementById('setHy2Hop').value = fmtRange(s.server.hy2_hop_range);
   document.getElementById('setHy2Sni').value = s.server.hy2_sni;
+  const host = s.server.domain || s.public_host || '<本机域名或IP>';
+  document.getElementById('relayCmdPreview').textContent =
+    `精品上行中转机一键部署示例：bash install.sh --relay-map 0.0.0.0:${s.server.loca_tcp_port}=${host}:${s.server.loca_tcp_port} --relay-map 0.0.0.0:${s.server.vless_port}=${host}:${s.server.vless_port}`;
 }
 
 async function saveSettings() {
+  const upPortVal = parseInt(document.getElementById('setVlessUpPort').value, 10);
   const payload = {
     public_host: document.getElementById('setPublicHost').value.trim(),
     sub_base_url: document.getElementById('setSubBase').value.trim(),
@@ -1002,6 +1098,10 @@ async function saveSettings() {
     cert_path: document.getElementById('setCertPath').value.trim() || null,
     key_path: document.getElementById('setKeyPath').value.trim() || null,
     loca_udp_hop_range: parseRange(document.getElementById('setLocaHop').value),
+    udp_obfs_enabled: document.getElementById('setUdpObfs').value === 'true',
+    asymmetric_control_endpoint: document.getElementById('setCtrlEndpoint').value.trim(),
+    vless_uplink_host: document.getElementById('setVlessUpHost').value.trim(),
+    vless_uplink_port: (upPortVal >= 1 && upPortVal <= 65535) ? upPortVal : 0,
     vless_enabled: document.getElementById('setVlessEn').value === 'true',
     vless_port: parseInt(document.getElementById('setVlessPort').value, 10) || 8443,
     vless_sni: document.getElementById('setVlessSni').value.trim(),

@@ -160,6 +160,20 @@ pub struct GlobalServerSettings {
     /// Leave empty/None to follow GitHub Releases `latest.json` automatically.
     #[serde(default)]
     pub min_client_version: Option<String>,
+
+    /// Optional Phase 2 Dual-VPS asymmetric control/uplink endpoint (`host:port`) for CYL-Proto v2
+    /// (e.g., premium CN2/9929/CMIN2 relay forwarding P0/ACK/WindowUpdate to this large-traffic VPS).
+    #[serde(default)]
+    pub asymmetric_control_endpoint: Option<String>,
+
+    /// Optional Phase 2 Dual-VPS VLESS+XHTTP+REALITY uplink relay host for Shadowrocket/Happ
+    /// (generates XHTTP `downloadSettings` pulling 95-98% downlink directly from this VPS).
+    #[serde(default)]
+    pub vless_uplink_host: Option<String>,
+
+    /// Optional port on `vless_uplink_host` (defaults to `vless_port` when `None`).
+    #[serde(default)]
+    pub vless_uplink_port: Option<u16>,
 }
 
 impl Default for GlobalServerSettings {
@@ -200,6 +214,9 @@ impl Default for GlobalServerSettings {
             hy2_obfs_password: None,
             hy2_cert_pin_sha256: None,
             min_client_version: None,
+            asymmetric_control_endpoint: None,
+            vless_uplink_host: None,
+            vless_uplink_port: None,
         }
     }
 }
@@ -235,6 +252,18 @@ pub struct CountryLine {
     pub sub_token: String,
     /// Dedicated per-country residential proxy (or direct VPS egress if `enabled == false`).
     pub outbound: UpstreamProxyConfig,
+    /// Enterprise / team grouping label for tenant filtering.
+    #[serde(default)]
+    pub group_name: String,
+    /// Max concurrent distinct client IP addresses allowed on this line (`0` = unlimited).
+    #[serde(default)]
+    pub max_devices: u32,
+    /// Per-line blocked domain rules (`example.com`, `full:a.b`, `keyword:ad`) enforced across CYL/Xray/Hy2.
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    /// Per-line direct-egress domain rules (bypass residential proxy onto VPS direct egress).
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
     pub note: String,
     pub created_at: u64,
 }
@@ -271,6 +300,10 @@ impl CountryLine {
             hy2_password: random_urlsafe(16),
             sub_token: random_urlsafe(24),
             outbound,
+            group_name: String::new(),
+            max_devices: 0,
+            blocked_domains: Vec::new(),
+            direct_domains: Vec::new(),
             note,
             created_at: unix_now_secs(),
         }
@@ -305,6 +338,7 @@ impl CountryLine {
             TenantStatus::Expired => "expired",
             TenantStatus::QuotaExceeded => "quota_exceeded",
             TenantStatus::Disabled => "disabled",
+            TenantStatus::DeviceLimitExceeded => "device_limit_exceeded",
         }
     }
 
@@ -464,6 +498,13 @@ impl PanelDb {
         } else {
             None
         };
+        tuning.asymmetric_control_endpoint = self
+            .server
+            .asymmetric_control_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         NodeConfig {
             id: line.id.clone(),
@@ -486,21 +527,71 @@ impl PanelDb {
         if !self.server.vless_enabled || self.server.vless_public_key.is_empty() {
             return None;
         }
-        let host = self.effective_host();
+        let downlink_host = self.effective_host();
         let label = urlencoding_component(&format!("{} {}-VLESS", line.flag, line.name));
         let path = urlencoding_component(&self.server.vless_xhttp_path);
         let sni = urlencoding_component(&self.server.vless_sni);
-        Some(format!(
-            "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&path={}&mode=auto#{}",
-            line.vless_uuid,
-            host,
-            self.server.vless_port,
-            sni,
-            self.server.vless_public_key,
-            self.server.vless_short_id,
-            path,
-            label,
-        ))
+
+        let fmt_uri_host = |h: &str| -> String {
+            let trimmed = h.trim().trim_start_matches('[').trim_end_matches(']');
+            if trimmed.contains(':') {
+                format!("[{trimmed}]")
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if let Some(uplink_host) = self
+            .server
+            .vless_uplink_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let uplink_port = self.server.vless_uplink_port.unwrap_or(self.server.vless_port);
+            let extra_json = serde_json::json!({
+                "downloadSettings": {
+                    "address": downlink_host,
+                    "port": self.server.vless_port,
+                    "network": "xhttp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": self.server.vless_sni,
+                        "fingerprint": "chrome",
+                        "publicKey": self.server.vless_public_key,
+                        "shortId": self.server.vless_short_id,
+                    },
+                    "xhttpSettings": {
+                        "path": self.server.vless_xhttp_path,
+                        "mode": "auto",
+                    }
+                }
+            });
+            let extra_enc = urlencoding_component(&extra_json.to_string());
+            Some(format!(
+                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&path={}&mode=packet-up&extra={}#{}",
+                line.vless_uuid,
+                fmt_uri_host(uplink_host),
+                uplink_port,
+                sni,
+                self.server.vless_public_key,
+                self.server.vless_short_id,
+                path,
+                extra_enc,
+                label,
+            ))
+        } else {
+            Some(format!(
+                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&path={}&mode=auto#{}",
+                line.vless_uuid,
+                fmt_uri_host(&downlink_host),
+                self.server.vless_port,
+                sni,
+                self.server.vless_public_key,
+                self.server.vless_short_id,
+                path,
+                label,
+            ))
+        }
     }
 
     pub fn build_hy2_uri(&self, line: &CountryLine) -> Option<String> {
@@ -596,6 +687,45 @@ pub fn urlencoding_component(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
+/// Match a target hostname against per-line domain rules (`example.com`, `domain:example.com`,
+/// `full:exact.host`, `keyword:substr`), case-insensitively with strict label-boundary checks.
+pub fn domain_matches_rules(host: &str, rules: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || rules.is_empty() {
+        return false;
+    }
+    for raw in rules {
+        let r = raw.trim().to_ascii_lowercase();
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(exact) = r.strip_prefix("full:") {
+            if h == exact.trim_end_matches('.') {
+                return true;
+            }
+        } else if let Some(kw) = r.strip_prefix("keyword:") {
+            if !kw.is_empty() && h.contains(kw) {
+                return true;
+            }
+        } else {
+            let dom = r
+                .strip_prefix("domain:")
+                .unwrap_or(&r)
+                .trim_start_matches('.')
+                .trim_end_matches('.');
+            if !dom.is_empty()
+                && (h == dom
+                    || (h.len() > dom.len()
+                        && h.ends_with(dom)
+                        && h.as_bytes()[h.len() - dom.len() - 1] == b'.'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +756,74 @@ mod tests {
         sa.used_down_bytes = 0;
         sa.expires_at = Some(now - 10);
         assert_eq!(sa.evaluate_status(now), TenantStatus::Expired);
+    }
+
+    #[test]
+    fn dual_vps_vless_download_settings_and_domain_rules_work() {
+        let (mut db, _) = PanelDb::init_default("dl.example.com".into());
+        db.server.camo_mode = "own_cert".into();
+        db.server.domain = Some("dl.example.com".into());
+        db.server.vless_enabled = true;
+        db.server.vless_port = 8443;
+        db.server.vless_public_key = "test-pubkey-123".into();
+        db.server.vless_short_id = "abcd1234".into();
+        db.server.vless_sni = "www.microsoft.com".into();
+        db.server.vless_xhttp_path = "/xhttp-path".into();
+
+        // Single-VPS default: mode=auto, no extra downloadSettings
+        let line = db.lines[0].clone();
+        let single_uri = db.build_vless_uri(&line).expect("vless uri");
+        assert!(single_uri.contains("@dl.example.com:8443?"));
+        assert!(single_uri.contains("mode=auto"));
+        assert!(!single_uri.contains("downloadSettings"));
+
+        // Dual-VPS asymmetric split: uplink -> cn2.example.com:9443, downlink -> dl.example.com:8443
+        db.server.asymmetric_control_endpoint = Some("cn2.example.com:443".into());
+        db.server.vless_uplink_host = Some("cn2.example.com".into());
+        db.server.vless_uplink_port = Some(9443);
+
+        let split_uri = db.build_vless_uri(&line).expect("split vless uri");
+        assert!(split_uri.contains("@cn2.example.com:9443?"));
+        assert!(split_uri.contains("mode=packet-up"));
+        let parsed = url::Url::parse(&split_uri).expect("valid vless url");
+        let extra_raw = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "extra")
+            .map(|(_, v)| v.into_owned())
+            .expect("extra query param");
+        let extra_json: serde_json::Value = serde_json::from_str(&extra_raw).expect("valid extra JSON");
+        assert_eq!(extra_json["downloadSettings"]["address"], "dl.example.com");
+        assert_eq!(extra_json["downloadSettings"]["port"], 8443);
+        assert_eq!(extra_json["downloadSettings"]["network"], "xhttp");
+        assert_eq!(extra_json["downloadSettings"]["security"], "reality");
+        assert_eq!(
+            extra_json["downloadSettings"]["realitySettings"]["publicKey"],
+            "test-pubkey-123"
+        );
+        assert_eq!(
+            extra_json["downloadSettings"]["xhttpSettings"]["path"],
+            "/xhttp-path"
+        );
+
+        // CYL-Proto v2 URI propagates ctrl=cn2.example.com:443 cleanly
+        let loca_uri = db.build_loca_uri(&line).expect("loca uri");
+        let decoded = loca_proto::decode_loca_uri(&loca_uri).expect("decode loca uri");
+        assert_eq!(
+            decoded.tuning.asymmetric_control_endpoint.as_deref(),
+            Some("cn2.example.com:443")
+        );
+
+        // Per-line domain matching rules
+        let rules = vec![
+            "example.com".to_string(),
+            "full:exact.host.net".to_string(),
+            "keyword:telemetry".to_string(),
+        ];
+        assert!(domain_matches_rules("example.com", &rules));
+        assert!(domain_matches_rules("sub.Example.COM.", &rules));
+        assert!(!domain_matches_rules("badexample.com", &rules));
+        assert!(domain_matches_rules("exact.host.net", &rules));
+        assert!(!domain_matches_rules("a.exact.host.net", &rules));
+        assert!(domain_matches_rules("api-telemetry.foo.org", &rules));
     }
 }

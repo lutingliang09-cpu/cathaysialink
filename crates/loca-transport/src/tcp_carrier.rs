@@ -12,8 +12,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, warn};
 
 use loca_proto::{
-    CamouflageMode, Carrier, CarrierKind, Frame, FrameType, PongPayload, Priority, ProtoError,
-    Result,
+    CamouflageMode, Carrier, CarrierKind, CarrierRole, Frame, FrameType, PongPayload, Priority,
+    ProtoError, Result,
 };
 
 use crate::auth::{verify_multi_tenant, AuthToken, ReplayGuard, TenantKey, TenantStatus};
@@ -31,6 +31,7 @@ const HANDSHAKE_REJECT_MAGIC: u64 = 0x4C4F_4341_5245_4A31; // "LOCAREJ1"
 /// - OwnCert mode (real tokio-rustls TLS 1.3 + AnyTLS dynamic padding)
 pub struct StealthTcpCarrier {
     id: u32,
+    role: CarrierRole,
     label: String,
     created_at: Instant,
     writer: AsyncMutex<(Box<dyn AsyncWrite + Unpin + Send>, StealthRecordWriter)>,
@@ -52,8 +53,33 @@ impl StealthTcpCarrier {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::from_parts_with_role(
+            id,
+            CarrierRole::Bidirectional,
+            label,
+            r,
+            w,
+            rec_reader,
+            rec_writer,
+        )
+    }
+
+    pub fn from_parts_with_role<R, W>(
+        id: u32,
+        role: CarrierRole,
+        label: String,
+        r: R,
+        w: W,
+        rec_reader: StealthRecordReader,
+        rec_writer: StealthRecordWriter,
+    ) -> Arc<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         Arc::new(Self {
             id,
+            role,
             label,
             created_at: Instant::now(),
             writer: AsyncMutex::new((Box::new(w), rec_writer)),
@@ -67,6 +93,32 @@ impl StealthTcpCarrier {
     /// Connect client-side StealthTcpCarrier to server using either BorrowDecoy or OwnCert mode.
     pub async fn connect_client(
         id: u32,
+        server_addr: &str,
+        session_id: u64,
+        master_key: [u8; 32],
+        camo: &CamouflageMode,
+        anytls_padding: bool,
+        allow_insecure_cert_for_test: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::connect_client_with_role(
+            id,
+            CarrierRole::Bidirectional,
+            server_addr,
+            session_id,
+            master_key,
+            camo,
+            anytls_padding,
+            allow_insecure_cert_for_test,
+        )
+        .await
+    }
+
+    /// Connect client-side StealthTcpCarrier with an explicit asymmetric routing `CarrierRole`
+    /// (e.g., `CarrierRole::ControlUplinkOnly` over a premium CN2/9929/CMIN2 control relay).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_client_with_role(
+        id: u32,
+        role: CarrierRole,
         server_addr: &str,
         session_id: u64,
         master_key: [u8; 32],
@@ -136,9 +188,15 @@ impl StealthTcpCarrier {
                 }
 
                 let (r, w) = sock.into_split();
-                Ok(Self::from_parts(
+                let prefix = if role == CarrierRole::ControlUplinkOnly {
+                    "tcp-ctrl-borrow"
+                } else {
+                    "tcp-borrow"
+                };
+                Ok(Self::from_parts_with_role(
                     id,
-                    format!("tcp-borrow-{id}"),
+                    role,
+                    format!("{prefix}-{id}"),
                     r,
                     w,
                     rec_reader,
@@ -167,9 +225,15 @@ impl StealthTcpCarrier {
                 tls_stream.flush().await?;
 
                 let (r, w) = tokio::io::split(tls_stream);
-                Ok(Self::from_parts(
+                let prefix = if role == CarrierRole::ControlUplinkOnly {
+                    "tcp-ctrl-cert"
+                } else {
+                    "tcp-cert"
+                };
+                Ok(Self::from_parts_with_role(
                     id,
-                    format!("tcp-cert-{id}"),
+                    role,
+                    format!("{prefix}-{id}"),
                     r,
                     w,
                     StealthRecordReader::new_tls_inner(),
@@ -188,6 +252,10 @@ impl Carrier for StealthTcpCarrier {
 
     fn kind(&self) -> CarrierKind {
         CarrierKind::StealthTcp
+    }
+
+    fn role(&self) -> CarrierRole {
+        self.role
     }
 
     fn label(&self) -> String {
