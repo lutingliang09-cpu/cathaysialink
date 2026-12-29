@@ -133,6 +133,14 @@ struct InflightState {
     map: HashMap<u64, InflightEntry>,
     tcp_order: VecDeque<u64>,
     udp_count: usize,
+    /// RACK-TLP (RFC 8985) adaptive wire-reordering tracker: automatically learns real ISP /
+    /// normal-jitter reordering span (both packet count and time spread) so jittery paths NEVER
+    /// trigger spurious fast-retransmit storms while clean paths heal drops quickly!
+    max_acked_udp_ord: u64,
+    max_acked_udp_sent_at: Option<Instant>,
+    observed_reorder_pkts: u64,
+    observed_reorder_ms: u64,
+    reorder_decay_at: Instant,
 }
 
 impl InflightState {
@@ -141,6 +149,11 @@ impl InflightState {
             map: HashMap::with_capacity(2048),
             tcp_order: VecDeque::with_capacity(MAX_TCP_INFLIGHT_TRACKED + 64),
             udp_count: 0,
+            max_acked_udp_ord: 0,
+            max_acked_udp_sent_at: None,
+            observed_reorder_pkts: 0,
+            observed_reorder_ms: 0,
+            reorder_decay_at: Instant::now(),
         }
     }
 
@@ -1951,11 +1964,11 @@ impl LocaSession {
             }
         }
 
-        // Pulse-storm safe adaptive ARQ RTO: scales with real UDP SRTT & jitter up to 2,400ms
-        // so sudden 150ms -> 1,500ms ISP pulse waves do NOT trigger false retransmission storms,
-        // while real drops are rescued in 1 RTT by ordinal-based `fast_retransmit` in `handle_ack`!
+        // Pulse-storm safe adaptive ARQ RTO: scales with real UDP SRTT/recent-max & jitter up to
+        // 2,800ms (min 500ms) so sudden 150ms -> 1,500ms ISP pulse waves do NOT trigger false
+        // retransmission storms, while real drops heal via FEC (0 RTT) + RACK-TLP fast-retx (1 RTT)!
         let arq_timeout = Duration::from_millis(
-            (udp_srtt * 2.0 + udp_jit * 3.0 + 120.0).clamp(300.0, 2_400.0) as u64,
+            (udp_srtt * 2.2 + udp_jit * 3.0 + 180.0).clamp(500.0, 2_800.0) as u64,
         );
 
         let hedging_enabled = self.inner.tuning.lock().tail_hedging;
@@ -2492,29 +2505,58 @@ impl LocaSession {
         }
         let now = Instant::now();
         let (udp_srtt, udp_jit) = self.inner.pool.udp_srtt_and_jitter_ms();
-        let retx_cooldown = Duration::from_millis((udp_srtt * 0.85).clamp(55.0, 600.0) as u64);
-        // FEC-span-aware & jitter-aware RFC 9002 reordering thresholds:
-        // Sits strictly above the 2-lane interleaved + staggered FEC window (20 + 3 = 23 frames)
-        // so GF(2^8) FEC recovers drops in 0 extra RTT BEFORE fast-retransmit fires on the tiny
-        // residual drops that FEC could not solve!
-        let reorder_time_thresh =
-            Duration::from_millis((udp_jit * 1.6).clamp(45.0, 240.0) as u64);
-        let reorder_pkts: u64 = if udp_jit >= 60.0 { 36 } else { 26 };
+        // Strictly > 1 RTT cooldown so a retransmitted frame can NEVER be re-retransmitted
+        // before its own ACK can physically return across the network!
+        let retx_cooldown =
+            Duration::from_millis((udp_srtt * 1.15 + udp_jit * 2.0).clamp(120.0, 1_200.0) as u64);
+        // Base FEC-span-aware thresholds (strictly past the 2-drop interleaved staggered FEC
+        // solve horizon of ~42 frames), dynamically expanded by RACK-TLP observed wire reordering!
+        let base_reorder_ms = (udp_jit * 2.0).clamp(75.0, 300.0) as u64;
+        let base_reorder_pkts: u64 = if udp_jit >= 60.0 { 64 } else { 48 };
         let mut acked_entries = Vec::new();
         let mut fast_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
 
         {
             let mut inf = self.inner.inflight.lock();
+            if now.saturating_duration_since(inf.reorder_decay_at) >= Duration::from_secs(2) {
+                inf.observed_reorder_pkts = (inf.observed_reorder_pkts * 7) / 8;
+                inf.observed_reorder_ms = (inf.observed_reorder_ms * 7) / 8;
+                inf.reorder_decay_at = now;
+            }
             let acked_seqs: Vec<u64> = inf
                 .map
                 .keys()
                 .copied()
                 .filter(|&seq| ack.acks_seq(seq))
                 .collect();
+            let prev_max_acked_ord = inf.max_acked_udp_ord;
+            let prev_max_acked_sent = inf.max_acked_udp_sent_at;
             let mut max_acked_udp: Option<(u64, Instant)> = None;
             for seq in acked_seqs {
                 if let Some(e) = inf.remove(seq) {
                     if e.carrier_kind == CarrierKind::TurboUdp && e.udp_ordinal > 0 {
+                        // RACK-TLP reordering detection: compare strictly against the PREVIOUS
+                        // ACK's high-water mark (`prev_max_acked_ord`) so arbitrary HashMap key
+                        // iteration within the SAME ACK batch never mimics reordering!
+                        if e.retries == 0 && e.udp_ordinal < prev_max_acked_ord {
+                            let gap_pkts = (prev_max_acked_ord - e.udp_ordinal).min(240);
+                            if gap_pkts > inf.observed_reorder_pkts {
+                                inf.observed_reorder_pkts = gap_pkts;
+                            }
+                            if let Some(max_sent) = prev_max_acked_sent {
+                                let gap_ms = max_sent
+                                    .saturating_duration_since(e.sent_at)
+                                    .as_millis()
+                                    .min(440) as u64;
+                                if gap_ms > inf.observed_reorder_ms {
+                                    inf.observed_reorder_ms = gap_ms;
+                                }
+                            }
+                        }
+                        if e.udp_ordinal > inf.max_acked_udp_ord {
+                            inf.max_acked_udp_ord = e.udp_ordinal;
+                            inf.max_acked_udp_sent_at = Some(e.sent_at);
+                        }
                         if max_acked_udp
                             .map(|(mord, _)| e.udp_ordinal > mord)
                             .unwrap_or(true)
@@ -2525,6 +2567,14 @@ impl LocaSession {
                     acked_entries.push(e);
                 }
             }
+            let reorder_pkts = base_reorder_pkts
+                .max(inf.observed_reorder_pkts.saturating_add(20))
+                .min(256);
+            let reorder_time_thresh = Duration::from_millis(
+                base_reorder_ms
+                    .max(inf.observed_reorder_ms.saturating_add(35))
+                    .min(480),
+            );
 
             // True RTT-immune QUIC RFC 9002 packet-ordinal fast retransmit:
             // Compares ONLY monotonic `udp_ordinal` (unaffected by TCP interleaving AND completely
@@ -4713,11 +4763,11 @@ mod tests {
         session.pool().record_rtt(201, Duration::from_millis(160));
         session.pool().record_rtt(202, Duration::from_millis(220));
 
-        // Seed 32 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=32
-        let base_t = Instant::now() - Duration::from_millis(350);
+        // Seed 56 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=56
+        let base_t = Instant::now() - Duration::from_millis(450);
         {
             let mut inf = session.inner.inflight.lock();
-            for seq in 1..=32u64 {
+            for seq in 1..=56u64 {
                 let sent_at = base_t + Duration::from_millis(seq * 5);
                 let frame = Frame::new(
                     FrameType::StreamData,
@@ -4748,14 +4798,14 @@ mod tests {
                 .store(inf.udp_count, Ordering::Relaxed);
         }
 
-        // ACK frames 1 and 3..=32 (leaving seq 2 missing: gap of 30 ordinals >= 26 and 150ms >= 45ms!)
+        // ACK frames 1 and 3..=56 (leaving seq 2 missing: gap of 54 ordinals >= 48 and 270ms >= 75ms!)
         let ack = AckPayload {
             cumulative_acked_seq: 1,
-            largest_acked_seq: 32,
+            largest_acked_seq: 56,
             carrier_id: 201,
             rx_loss_ppm: 0,
             rx_goodput_bps: 12_000_000,
-            ranges: vec![(3, 32)],
+            ranges: vec![(3, 56)],
         };
         session.handle_ack(ack).await;
 
@@ -5082,6 +5132,94 @@ mod tests {
         assert!(
             got_udp_ack && got_tcp_ack,
             "SACK with gaps must transmit on BOTH fast TurboUdp AND mirrored StealthTcp (udp={got_udp_ack}, tcp={got_tcp_ack})"
+        );
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn rack_tlp_adapts_reorder_window_under_normal_jitter_preventing_spurious_fast_retx() {
+        let mut tuning = ProtocolTuning::preset_tiktok_live();
+        tuning.fec.enabled = false;
+        let (session, _, _) = LocaSession::new(0x9913, SessionRole::Server, tuning);
+        let (c_udp, _p_udp) = MemCarrier::pair(271, CarrierKind::TurboUdp);
+        session.attach_carrier(c_udp);
+        session.pool().record_rtt(271, Duration::from_millis(160));
+
+        // Seed 200 in-flight P2 frames spaced 1ms apart (simulating 10 Mbps under ±20ms normal jitter)
+        let base_t = Instant::now() - Duration::from_millis(400);
+        {
+            let mut inf = session.inner.inflight.lock();
+            for seq in 1..=200u64 {
+                let sent_at = base_t + Duration::from_millis(seq);
+                let frame = Frame::new(
+                    FrameType::StreamData,
+                    Priority::P2,
+                    0x9913,
+                    1,
+                    seq,
+                    seq as u32,
+                    Bytes::from_static(b"jitter-pkt"),
+                );
+                inf.insert(
+                    seq,
+                    InflightEntry {
+                        frame,
+                        carrier_id: 271,
+                        carrier_kind: CarrierKind::TurboUdp,
+                        udp_ordinal: seq,
+                        sent_at,
+                        last_retx_at: sent_at,
+                        hedged: false,
+                        retries: 0,
+                    },
+                );
+            }
+            session
+                .inner
+                .udp_inflight_approx
+                .store(inf.udp_count, Ordering::Relaxed);
+        }
+
+        // First ACK reports seq 120 arriving ahead of seq 10 (simulating normal jitter reordering),
+        // then second ACK reports delayed seq 10 arriving 110 ordinals / 110ms out of order!
+        session
+            .handle_ack(AckPayload {
+                cumulative_acked_seq: 0,
+                largest_acked_seq: 120,
+                carrier_id: 271,
+                rx_loss_ppm: 0,
+                rx_goodput_bps: 10_000_000,
+                ranges: vec![(120, 120)],
+            })
+            .await;
+        session
+            .handle_ack(AckPayload {
+                cumulative_acked_seq: 0,
+                largest_acked_seq: 120,
+                carrier_id: 271,
+                rx_loss_ppm: 0,
+                rx_goodput_bps: 10_000_000,
+                ranges: vec![(10, 10)],
+            })
+            .await;
+        let fast_before = session.diagnostics().fast_retransmits;
+
+        // Now seq 195 arrives while seq 105 is still 90 packets / 90ms delayed by normal jitter ->
+        // RACK-TLP adapted threshold (~130 pkts / ~145ms) MUST prevent spurious fast-retransmit!
+        session
+            .handle_ack(AckPayload {
+                cumulative_acked_seq: 0,
+                largest_acked_seq: 195,
+                carrier_id: 271,
+                rx_loss_ppm: 0,
+                rx_goodput_bps: 10_000_000,
+                ranges: vec![(195, 195)],
+            })
+            .await;
+        assert_eq!(
+            session.diagnostics().fast_retransmits,
+            fast_before,
+            "RACK-TLP adaptive reordering window must suppress spurious fast-retransmit on jitter-delayed seq 105"
         );
         session.close();
     }

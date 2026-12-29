@@ -585,8 +585,9 @@ impl CarrierPool {
                 .map(|s| {
                     // Allow full pulse-storm SRTT up to 2,200ms and jitter up to 400ms so adaptive
                     // ARQ RTO scales cleanly past 1,500-1,750ms evening waves without false firing!
-                    // Take max(transport_rtt, cc_srtt) so sudden Nezha RTT spikes adapt immediately.
-                    let cc_srtt = s.cc.srtt_ms();
+                    // Take max(transport_rtt, cc_srtt, recent_max_rtt) so the VERY FIRST Nezha
+                    // latency spike adapts ARQ immediately instead of lagging behind EWMA.
+                    let cc_srtt = s.cc.srtt_ms().max(s.cc.recent_max_rtt_ms());
                     let srtt = s
                         .carrier
                         .transport_rtt_ms()

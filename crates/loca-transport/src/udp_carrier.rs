@@ -86,7 +86,13 @@ impl Controller for QuinnBrutalController {
     }
 
     fn window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 24, 8 * 1024 * 1024)
+        // LocaSession already runs the authoritative DelayBoundedBrutal CC (with rx_goodput_bps,
+        // rx_loss_ppm FEC split, and EDT pacing). Keep Quinn's transport window at a generous
+        // non-collapsing >=2MB BDP floor so Quinn's internal Pacer never double-throttles datagrams!
+        self.inner
+            .cwnd_bytes()
+            .max(2 * 1024 * 1024)
+            .clamp(self.mtu * 24, 8 * 1024 * 1024)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -94,7 +100,10 @@ impl Controller for QuinnBrutalController {
     }
 
     fn initial_window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 32, 1024 * 1024)
+        self.inner
+            .cwnd_bytes()
+            .max(2 * 1024 * 1024)
+            .clamp(self.mtu * 32, 4 * 1024 * 1024)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -105,7 +114,12 @@ impl Controller for QuinnBrutalController {
 fn build_transport_config(cc_cfg: CongestionConfig, obfs_enabled: bool) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(DelayBoundedBrutalFactory::new(cc_cfg)));
-    transport.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
+    // Tolerate real China->DE evening-peak jitter reordering (netem 20ms±20ms normal / Nezha waves)
+    // instead of RFC 9002's tiny default `packet_threshold = 3` (which falsely triggers QUIC loss
+    // events on every minor packet reorder!) and keep 20s idle timeout to survive 15s pulse storms.
+    transport.packet_threshold(128);
+    transport.time_threshold(1.5);
+    transport.max_idle_timeout(Some(VarInt::from_u32(20_000).into()));
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
     // Sized cleanly below PPPoE 1480 / LTE 1420 MTU (accounting for 14B UDP obfs header when enabled)
     // AND keep `min_mtu = 1340` so PLPMTUD under 15-20% loss NEVER drops `max_datagram_size()` below

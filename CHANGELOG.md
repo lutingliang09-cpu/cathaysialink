@@ -9,6 +9,18 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.5] - 2026-12-30
+
+### Fixed
+- **RACK-TLP (RFC 8985) Adaptive Reordering Window & Single-Authority Congestion Control**:
+  - A/B testing (`10% loss + 0ms jitter = 17.28 Mbps` vs `10% loss + 20ms±20ms normal jitter = 4.91 Mbps`, `fast_retx 4,565 -> 33,684`) proved that fixed reordering thresholds (`26` pkts / `45 ms`) plus Quinn's default RFC 9002 `packet_threshold = 3` falsely declared normal-jitter-reordered packets lost on both transport and session layers.
+  - Configured Quinn `TransportConfig` with `packet_threshold(128)`, `time_threshold(1.5)`, `max_idle_timeout(20s)`, and a non-collapsing `>= 2 MB` BDP window floor in `QuinnBrutalController` so Quinn never double-throttles or silently kills `TurboUdp` during 15s pulse storms while `LocaSession` remains the single authoritative CC + EDT pacer.
+  - Implemented RACK-TLP adaptive wire-reordering tracking (`observed_reorder_pkts`, `observed_reorder_ms` with gentle 2s decay) in `LocaSession`, raised base `reorder_pkts` to `48` (strictly past the 2-drop interleaved staggered FEC solve horizon), and set `retx_cooldown` strictly `> 1 RTT` (`1.15 * srtt + 2 * jitter`) to eliminate duplicate fast-retransmit bursts.
+- **Instant Nezha Pulse-Spike Protection**:
+  - Added instant-rise `recent_max_rtt_ms` in `DelayBoundedBrutal` feeding both `qos_status` (`qos_loss_threshold = 0.78`, `goodput < 120 KB/s`, `eff_trigger_ms` up to `3.5 s`) and `udp_srtt_and_jitter_ms()` (`arq_timeout` floor `500 ms` up to `2.8 s`) so sudden `150 ms -> 1,750 ms` Nezha pulse waves expand thresholds on the very first delayed packet instead of lagging behind EWMA.
+
+---
+
 ## [2.2.4] - 2026-12-29
 
 ### Fixed

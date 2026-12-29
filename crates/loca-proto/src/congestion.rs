@@ -31,7 +31,7 @@ impl Default for CongestionConfig {
             target_bps: 12_500_000, // 100 Mbps default ceiling
             max_brutal_multiplier: 1.55,
             queue_delay_threshold_ms: 85,
-            qos_loss_threshold: 0.72,
+            qos_loss_threshold: 0.78,
             qos_trigger_ms: 1500,
         }
     }
@@ -51,6 +51,7 @@ pub struct DelayBoundedBrutal {
     rtt_initialized: bool,
     min_rtt_ms: f64,
     srtt_ms: f64,
+    recent_max_rtt_ms: f64,
     rttvar_ms: f64,
     /// Recent packet outcome window: (timestamp, acked_bytes, lost_bytes, fec_recovered_bytes)
     samples: VecDeque<(Instant, u64, u64, u64)>,
@@ -72,6 +73,7 @@ impl DelayBoundedBrutal {
             rtt_initialized: false,
             min_rtt_ms: 120.0,
             srtt_ms: 120.0,
+            recent_max_rtt_ms: 120.0,
             rttvar_ms: 20.0,
             samples: VecDeque::with_capacity(256),
             throttled_since: None,
@@ -93,6 +95,7 @@ impl DelayBoundedBrutal {
             self.rtt_initialized = true;
             self.min_rtt_ms = ms;
             self.srtt_ms = ms;
+            self.recent_max_rtt_ms = ms;
             self.rttvar_ms = (ms * 0.1).max(1.0);
         } else {
             if ms < self.min_rtt_ms {
@@ -100,6 +103,11 @@ impl DelayBoundedBrutal {
             } else {
                 // Very slow upward drift so route changes eventually update baseline min_rtt
                 self.min_rtt_ms += (ms - self.min_rtt_ms) * 0.002;
+            }
+            if ms > self.recent_max_rtt_ms {
+                self.recent_max_rtt_ms = ms;
+            } else {
+                self.recent_max_rtt_ms = 0.94 * self.recent_max_rtt_ms + 0.06 * ms;
             }
             let diff = (self.srtt_ms - ms).abs();
             self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * diff;
@@ -292,13 +300,13 @@ impl DelayBoundedBrutal {
             .clamp(96 * 1024, 4_000_000);
 
         // Track sustained QoS throttling cliff:
-        // ONLY flag `Throttled` when unrecovered loss >= threshold AND actual delivered goodput
-        // has genuinely collapsed (< 180 KB/s = 1.44 Mbps)! A carrier actively delivering 5-40 Mbps
-        // through 15-20% evening loss or a pulse storm is NEVER blackholed and must NOT fail over!
+        // ONLY flag `Throttled` when unrecovered loss >= threshold (0.88) AND actual delivered
+        // goodput has genuinely collapsed (< 120 KB/s = 0.96 Mbps)! Real UDP blackholes hit 100%
+        // loss & 0 B/s cleanly, whereas live 15-20% evening pulse storms NEVER falsely fail over!
         let total = acked + lost + fec;
         let looks_throttled = total >= 16 * 1024
             && unrec_loss >= self.cfg.qos_loss_threshold
-            && goodput < 180_000;
+            && goodput < 120_000;
         if looks_throttled {
             if self.throttled_since.is_none() {
                 self.throttled_since = Some(now);
@@ -310,14 +318,17 @@ impl DelayBoundedBrutal {
 
     pub fn qos_status(&self, now: Instant) -> QosStatus {
         if let Some(since) = self.throttled_since {
-            // Scale throttling trigger window dynamically with live SRTT (`max(cfg, 1.8 * srtt)`
-            // capped at 3.5s) so sudden 150ms -> 1,750ms Nezha pulse-wave RTT jumps NEVER falsely
-            // trip `Throttled` before the first delayed ACKs return, while normal 150ms blackholes
-            // still fail over in `qos_trigger_ms` (1.5s)!
-            let eff_trigger_ms = self
-                .cfg
-                .qos_trigger_ms
-                .max(((self.srtt_ms * 1.8) as u64).min(3_500));
+            // Scale throttling trigger window dynamically when a pulse spike hits (`eff_rtt > 450ms`)
+            // so the VERY FIRST 1,200-1,750ms Nezha wave expands protection (up to 3.5s) instead of
+            // lagging behind EWMA, while normal-RTT blackholes still honor `qos_trigger_ms` exactly!
+            let eff_rtt = self.srtt_ms.max(self.recent_max_rtt_ms);
+            let eff_trigger_ms = if eff_rtt > 450.0 {
+                self.cfg
+                    .qos_trigger_ms
+                    .max(((eff_rtt * 2.0) as u64).min(3_500))
+            } else {
+                self.cfg.qos_trigger_ms
+            };
             if now.saturating_duration_since(since) >= Duration::from_millis(eff_trigger_ms) {
                 return QosStatus::Throttled;
             }
@@ -326,6 +337,10 @@ impl DelayBoundedBrutal {
             return QosStatus::Congested;
         }
         QosStatus::Healthy
+    }
+
+    pub fn recent_max_rtt_ms(&self) -> f64 {
+        self.recent_max_rtt_ms
     }
 
     pub fn pacing_rate_bps(&self) -> u64 {
