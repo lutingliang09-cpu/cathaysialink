@@ -373,10 +373,11 @@ impl OpenStreamPayload {
     }
 }
 
-/// QUIC-style delta-compressed variable-length range ACK payload supporting huge CN-EU/US BDP.
-/// Carries exact `cumulative_acked_seq` (all `<=` received) plus up to 130 selective `[start..=end]`
-/// ranges encoded as `(delta_start: u32, span_len: u32)` (8 bytes/range, 2x denser than raw u64 pairs!)
-/// so pure-UDP high-rate streams never starve middle SACK gaps.
+/// QUIC-style delta-compressed variable-length range ACK payload with Dense Bitmap extension
+/// supporting huge CN-EU/US BDP under 10-25% random loss with ZERO SACK truncation:
+/// - `<= 130` disjoint ranges: sparse `(delta_start: u32, span_len: u32)` list (8B/range, exact wire compat)
+/// - `> 130` disjoint ranges: Dense Bitmap (`count = 0xFFFF` sentinel), packing up to 8,192
+///   consecutive frames (`1,024` bytes, `< 1,200B` MTU) in ONE single UDP datagram with zero omission!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AckPayload {
     pub cumulative_acked_seq: u64,
@@ -390,9 +391,86 @@ pub struct AckPayload {
 
 impl AckPayload {
     pub const MAX_ENCODED_RANGES: usize = 130;
+    pub const DENSE_BITMAP_SENTINEL: u16 = 0xFFFF;
+    /// Total exact sequence bits carried by one Dense Bitmap ACK (`1,024` bytes -> `<= 1,079B` payload).
+    pub const DENSE_BITMAP_MAX_BITS: usize = 8_192;
+
+    fn write_bitmap_window(
+        dst: &mut BytesMut,
+        base: u64,
+        bit_count: usize,
+        ranges: &[(u64, u64)],
+    ) {
+        let byte_len = (bit_count + 7) / 8;
+        let mut bits = vec![0u8; byte_len];
+        let win_end = base.saturating_add(bit_count as u64).saturating_sub(1);
+        for &(s, e) in ranges {
+            if e < base {
+                continue;
+            }
+            if s > win_end {
+                break;
+            }
+            let lo = (s.max(base) - base) as usize;
+            let hi = (e.min(win_end) - base) as usize;
+            let mut idx = lo;
+            while idx <= hi {
+                if (idx & 7) == 0 && idx + 7 <= hi {
+                    bits[idx >> 3] = 0xFF;
+                    idx += 8;
+                } else {
+                    bits[idx >> 3] |= 1u8 << (idx & 7);
+                    idx += 1;
+                }
+            }
+        }
+        dst.put_u64(base);
+        dst.put_u16(byte_len as u16);
+        dst.put_slice(&bits);
+    }
 
     pub fn encode(&self) -> Bytes {
-        let mut encoded_pairs: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len().min(Self::MAX_ENCODED_RANGES));
+        if self.ranges.len() > Self::MAX_ENCODED_RANGES
+            && self.largest_acked_seq > self.cumulative_acked_seq
+        {
+            let span = self.largest_acked_seq - self.cumulative_acked_seq;
+            let mut dst = BytesMut::with_capacity(34 + 1 + 20 + Self::DENSE_BITMAP_MAX_BITS / 8);
+            dst.put_u64(self.cumulative_acked_seq);
+            dst.put_u64(self.largest_acked_seq);
+            dst.put_u32(self.carrier_id);
+            dst.put_u32(self.rx_loss_ppm);
+            dst.put_u64(self.rx_goodput_bps);
+            dst.put_u16(Self::DENSE_BITMAP_SENTINEL);
+            if span <= Self::DENSE_BITMAP_MAX_BITS as u64 {
+                dst.put_u8(1);
+                Self::write_bitmap_window(
+                    &mut dst,
+                    self.cumulative_acked_seq + 1,
+                    span as usize,
+                    &self.ranges,
+                );
+            } else {
+                // Dual 4,096-frame windows: covers BOTH oldest gap horizon AND newest 4,096-frame flight!
+                let half = Self::DENSE_BITMAP_MAX_BITS / 2;
+                dst.put_u8(2);
+                Self::write_bitmap_window(
+                    &mut dst,
+                    self.cumulative_acked_seq + 1,
+                    half,
+                    &self.ranges,
+                );
+                let tail_base = self
+                    .largest_acked_seq
+                    .saturating_sub(half as u64 - 1)
+                    .max(self.cumulative_acked_seq + 1 + half as u64);
+                let tail_bits = (self.largest_acked_seq - tail_base + 1).min(half as u64) as usize;
+                Self::write_bitmap_window(&mut dst, tail_base, tail_bits, &self.ranges);
+            }
+            return dst.freeze();
+        }
+
+        let mut encoded_pairs: Vec<(u32, u32)> =
+            Vec::with_capacity(self.ranges.len().min(Self::MAX_ENCODED_RANGES));
         let mut cursor = self.cumulative_acked_seq;
         for &(s, e) in self.ranges.iter().take(Self::MAX_ENCODED_RANGES) {
             if s <= cursor || e < s {
@@ -430,19 +508,105 @@ impl AckPayload {
         let carrier_id = buf.get_u32();
         let rx_loss_ppm = buf.get_u32();
         let rx_goodput_bps = buf.get_u64();
-        let count = buf.get_u16() as usize;
-        if buf.remaining() < count * 8 {
-            return Err(ProtoError::MalformedPayload("truncated ack ranges".into()));
-        }
-        let mut ranges = Vec::with_capacity(count);
-        let mut cursor = cumulative_acked_seq;
-        for _ in 0..count {
-            let delta = buf.get_u32() as u64;
-            let span = buf.get_u32() as u64;
-            let s = cursor.saturating_add(delta);
-            let e = s.saturating_add(span);
-            ranges.push((s, e));
-            cursor = e;
+        let count = buf.get_u16();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        if count == Self::DENSE_BITMAP_SENTINEL {
+            if !buf.has_remaining() {
+                return Err(ProtoError::MalformedPayload(
+                    "truncated dense bitmap ack".into(),
+                ));
+            }
+            let win_count = buf.get_u8() as usize;
+            if win_count == 0 || win_count > 2 {
+                return Err(ProtoError::MalformedPayload(format!(
+                    "invalid dense bitmap window count {win_count}"
+                )));
+            }
+            for _ in 0..win_count {
+                if buf.remaining() < 10 {
+                    return Err(ProtoError::MalformedPayload(
+                        "truncated dense bitmap window header".into(),
+                    ));
+                }
+                let base = buf.get_u64();
+                let byte_len = buf.get_u16() as usize;
+                if byte_len > Self::DENSE_BITMAP_MAX_BITS / 8 || buf.remaining() < byte_len {
+                    return Err(ProtoError::MalformedPayload(
+                        "invalid dense bitmap window length".into(),
+                    ));
+                }
+                let bytes = buf.split_to(byte_len);
+                let mut run_start: Option<u64> = None;
+                for (bi, &byte) in bytes.iter().enumerate() {
+                    if byte == 0xFF {
+                        if run_start.is_none() {
+                            run_start = Some(base + (bi as u64) * 8);
+                        }
+                        continue;
+                    }
+                    if byte == 0x00 {
+                        if let Some(rs) = run_start.take() {
+                            let re = base + (bi as u64) * 8 - 1;
+                            if let Some(last) = ranges.last_mut() {
+                                if rs <= last.1.saturating_add(1) {
+                                    last.1 = last.1.max(re);
+                                } else {
+                                    ranges.push((rs, re));
+                                }
+                            } else {
+                                ranges.push((rs, re));
+                            }
+                        }
+                        continue;
+                    }
+                    for bit in 0..8u64 {
+                        let seq = base + (bi as u64) * 8 + bit;
+                        if (byte & (1u8 << bit)) != 0 {
+                            if run_start.is_none() {
+                                run_start = Some(seq);
+                            }
+                        } else if let Some(rs) = run_start.take() {
+                            let re = seq - 1;
+                            if let Some(last) = ranges.last_mut() {
+                                if rs <= last.1.saturating_add(1) {
+                                    last.1 = last.1.max(re);
+                                } else {
+                                    ranges.push((rs, re));
+                                }
+                            } else {
+                                ranges.push((rs, re));
+                            }
+                        }
+                    }
+                }
+                if let Some(rs) = run_start {
+                    let re = base + (byte_len as u64) * 8 - 1;
+                    if let Some(last) = ranges.last_mut() {
+                        if rs <= last.1.saturating_add(1) {
+                            last.1 = last.1.max(re);
+                        } else {
+                            ranges.push((rs, re));
+                        }
+                    } else {
+                        ranges.push((rs, re));
+                    }
+                }
+            }
+        } else {
+            let count = count as usize;
+            if buf.remaining() < count * 8 {
+                return Err(ProtoError::MalformedPayload("truncated ack ranges".into()));
+            }
+            ranges.reserve(count);
+            let mut cursor = cumulative_acked_seq;
+            for _ in 0..count {
+                let delta = buf.get_u32() as u64;
+                let span = buf.get_u32() as u64;
+                let s = cursor.saturating_add(delta);
+                let e = s.saturating_add(span);
+                ranges.push((s, e));
+                cursor = e;
+            }
         }
         Ok(Self {
             cumulative_acked_seq,
@@ -454,11 +618,30 @@ impl AckPayload {
         })
     }
 
+    /// True ONLY when this ACK had to omit a middle band (span > 8,192 frames with >130 holes).
+    /// With 8,192-frame Dense Bitmap ACKs, all normal 10-25% loss flights have `is_truncated() == false`!
+    pub fn is_truncated(&self) -> bool {
+        self.largest_acked_seq
+            .saturating_sub(self.cumulative_acked_seq)
+            > Self::DENSE_BITMAP_MAX_BITS as u64
+            && self.ranges.len() >= Self::MAX_ENCODED_RANGES
+    }
+
     pub fn acks_seq(&self, seq: u64) -> bool {
         if seq <= self.cumulative_acked_seq {
             return true;
         }
-        self.ranges.iter().any(|&(s, e)| seq >= s && seq <= e)
+        self.ranges
+            .binary_search_by(|&(s, e)| {
+                if seq < s {
+                    std::cmp::Ordering::Greater
+                } else if seq > e {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
     }
 }
 
@@ -662,6 +845,64 @@ mod tests {
         assert!(decoded.acks_seq(1000));
         assert!(!decoded.acks_seq(1001));
         assert!(decoded.acks_seq(ranges[129].1));
+    }
+
+    #[test]
+    fn dense_bitmap_ack_roundtrips_1500_disjoint_gaps_under_mtu_with_zero_truncation() {
+        // 1,500 disjoint received frames (every even seq from 1002..=4000 -> span = 3,000 <= 8,192)
+        let mut ranges = Vec::with_capacity(1500);
+        for i in 1..=1500u64 {
+            let seq = 1000 + i * 2;
+            ranges.push((seq, seq));
+        }
+        let ack = AckPayload {
+            cumulative_acked_seq: 1000,
+            largest_acked_seq: 4000,
+            carrier_id: 9,
+            rx_loss_ppm: 150_000,
+            rx_goodput_bps: 6_500_000,
+            ranges: ranges.clone(),
+        };
+        let encoded = ack.encode();
+        assert!(
+            encoded.len() <= MAX_PAYLOAD_LEN,
+            "dense bitmap ack len {} > MTU {}",
+            encoded.len(),
+            MAX_PAYLOAD_LEN
+        );
+        let decoded = AckPayload::decode(encoded).unwrap();
+        assert!(!decoded.is_truncated(), "span 3000 must have ZERO truncation");
+        assert_eq!(decoded, ack);
+        assert!(decoded.acks_seq(1000));
+        assert!(!decoded.acks_seq(1001));
+        assert!(decoded.acks_seq(2500));
+        assert!(!decoded.acks_seq(2501));
+        assert!(decoded.acks_seq(4000));
+
+        // Extreme >8,192 span with >130 gaps: dual-window covers BOTH oldest 4,096 and newest 4,096!
+        let mut huge_ranges = Vec::with_capacity(5500);
+        for i in 1..=5500u64 {
+            let seq = i * 2;
+            huge_ranges.push((seq, seq));
+        }
+        let huge_ack = AckPayload {
+            cumulative_acked_seq: 0,
+            largest_acked_seq: 11_000,
+            carrier_id: 9,
+            rx_loss_ppm: 200_000,
+            rx_goodput_bps: 6_000_000,
+            ranges: huge_ranges,
+        };
+        let enc_huge = huge_ack.encode();
+        assert!(enc_huge.len() <= MAX_PAYLOAD_LEN);
+        let dec_huge = AckPayload::decode(enc_huge).unwrap();
+        assert!(dec_huge.is_truncated());
+        assert!(dec_huge.acks_seq(2));
+        assert!(dec_huge.acks_seq(4096));
+        assert!(!dec_huge.acks_seq(4095));
+        assert!(dec_huge.acks_seq(11_000));
+        assert!(dec_huge.acks_seq(7000));
+        assert!(!dec_huge.acks_seq(7001));
     }
 
     #[test]

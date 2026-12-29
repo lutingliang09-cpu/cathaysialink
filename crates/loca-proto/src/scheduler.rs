@@ -53,6 +53,8 @@ pub struct CarrierSlot {
     pub fec_recovered: u64,
     pub last_tx_at: Instant,
     pub last_rx_at: Instant,
+    /// Last time outbound frames on this carrier were genuinely ACKed (NOT arbitrary inbound Pings).
+    pub last_ack_at: Option<Instant>,
     /// Consecutive send/recv silence start while frames were sent.
     pub unacked_since: Option<Instant>,
     pub rtt_verified: bool,
@@ -78,6 +80,7 @@ impl CarrierSlot {
             fec_recovered: 0,
             last_tx_at: now,
             last_rx_at: now,
+            last_ack_at: None,
             unacked_since: None,
             rtt_verified: false,
             rr_penalty: 0,
@@ -476,6 +479,7 @@ impl CarrierPool {
                 slot.fec_recovered += 1;
             }
             slot.last_rx_at = now;
+            slot.last_ack_at = Some(now);
             slot.unacked_since = if slot.inflight_bytes > 0 {
                 Some(now)
             } else {
@@ -614,6 +618,31 @@ impl CarrierPool {
                         s.health,
                         CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
                     )
+            })
+            .unwrap_or(false)
+    }
+
+    /// True iff `carrier_id` is a live (non-failover, non-throttled) TurboUDP carrier that has
+    /// genuinely ACKed outbound data within `max_silence`. Cleanly separates 10-20% random loss
+    /// (keep retries on UDP `hi`, never spilling onto lossy TCP RTO!) from a 100% asymmetric UDP
+    /// blackhole (immediately escalate onto StealthTCP!).
+    pub fn is_udp_actively_acking(&self, carrier_id: u32, max_silence: Duration) -> bool {
+        let now = Instant::now();
+        let g = self.inner.read();
+        if g.udp_failover_active {
+            return false;
+        }
+        g.slots
+            .get(&carrier_id)
+            .map(|s| {
+                s.carrier.kind() == CarrierKind::TurboUdp
+                    && matches!(
+                        s.health,
+                        CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
+                    )
+                    && s.last_ack_at
+                        .map(|t| now.saturating_duration_since(t) <= max_silence)
+                        .unwrap_or(false)
             })
             .unwrap_or(false)
     }

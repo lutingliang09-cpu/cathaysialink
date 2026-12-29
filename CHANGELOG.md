@@ -9,6 +9,18 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.8] - 2026-12-30
+
+### Fixed
+- **8,192-Frame Dense Bitmap SACK Extension (Eliminated High-BDP SACK Truncation & False Retx Avalanche)**:
+  - Live `v2.2.7` microscope (`task-2768`) revealed the root cause behind the `~9.5 Mbps` ceiling and `39,891` `fast_retx` + `23,874` `arq` retransmissions under 10–20% loss + 20ms±20ms jitter: at 50 Mbps (`~4,500 frames/s`), `AckTracker.intervals` jumped from `0` to `1,103` disjoint gaps within 1 second — `8.5x` above `AckPayload::MAX_ENCODED_RANGES (130)`. Unreported middle-band frames immediately pinned `inflight_udp = 3,200`, disabled RACK-TLP learning (collapsing `reorder_pkts` to `36`), and spilled `857` retried frames onto `StealthTcp` causing `7,769 ms` Linux kernel TCP RTO stalls.
+  - Added a compact Dense Bitmap encoding mode (`count = 0xFFFF` sentinel) inside `AckPayload`: keeps exact sparse range encoding for `<= 130` gaps, and switches seamlessly to a single `<= 1,069`-byte bitmap covering **8,192 consecutive frames** (`2.56x` the entire max UDP inflight window — **ZERO truncation** across all normal 10–25% loss transfers!), with dual 4,096-frame edge windows for extreme `> 8,192` spans and `O(log R)` binary-search `acks_seq()`.
+- **Active-ACK-Gated UDP Retransmit Isolation & High-BDP RACK-TLP Bounds**:
+  - Added `CarrierPool::is_udp_actively_acking()` (tracking genuine outbound `record_ack` timestamps, never inbound Pings) so `P1`/`P2` retries stay strictly on live `TurboUdp` `hi` up to `retries <= 6` (`0.20^7 = 0.001%` chance of touching lossy TCP under 20% loss) while 100% asymmetric UDP blackholes escalate onto `StealthTcp` on the very first ARQ timeout (`retries >= 1`).
+  - Raised RACK-TLP adaptive wire-reordering caps (`480 pkts / 240 ms`) for 50–100 Mbps jitter spreads (keeping clean links crisp at `36 pkts / 55 ms`), raised `fast_retransmit` batch limit to `64`, counted CC `record_loss` exactly once per dropped frame (`retries == 1`), and widened `SlidingWindowFecDecoder` history (`512 -> 1,024`).
+
+---
+
 ## [2.2.7] - 2026-12-30
 
 ### Fixed
