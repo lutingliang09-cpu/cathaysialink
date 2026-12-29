@@ -239,11 +239,12 @@ impl DelayBoundedBrutal {
             } else {
                 self.delivery_rate_bps = ((self.delivery_rate_bps as f64 * 0.65)
                     + (goodput as f64 * 0.35)) as u64;
-                if self.delivery_rate_bps >= self.max_delivery_bps
+                let peak_sample = goodput.max(self.delivery_rate_bps);
+                if peak_sample >= self.max_delivery_bps
                     || now.saturating_duration_since(self.max_delivery_updated_at)
                         >= Duration::from_secs(4)
                 {
-                    self.max_delivery_bps = self.delivery_rate_bps.max(
+                    self.max_delivery_bps = peak_sample.max(
                         (self.max_delivery_bps as f64 * 0.90) as u64,
                     );
                     self.max_delivery_updated_at = now;
@@ -283,8 +284,12 @@ impl DelayBoundedBrutal {
                 1.05
             } else if unrec_loss >= 0.45 {
                 0.92
+            } else if queue_delay_ms <= 35.0 && unrec_loss < 0.35 {
+                // Fast BBR ProbeBW ramp when physical link has ZERO bufferbloat so throughput
+                // snaps straight back to full pipe capacity in 1-2s after any dip or wave!
+                1.55
             } else {
-                1.22
+                1.25
             };
             (pipe_est * probe_gain * delay_gain)
                 .clamp(250_000.0, target * self.cfg.max_brutal_multiplier)

@@ -605,6 +605,22 @@ impl CarrierPool {
         udp_sample.unwrap_or_else(|| (self.fastest_srtt_ms().clamp(20.0, 2_200.0), 20.0))
     }
 
+    /// Return the lowest observed `min_rtt_ms` across active TurboUDP carriers (used by RFC 8985
+    /// RACK-TLP spurious-retransmit detection: an ACK arriving `< 0.75 * min_rtt` after a retry
+    /// proves mathematically that the ORIGINAL packet arrived via wire reordering!).
+    pub fn udp_min_rtt_ms(&self) -> f64 {
+        let g = self.inner.read();
+        g.slots
+            .values()
+            .filter(|s| {
+                s.carrier.kind() == CarrierKind::TurboUdp
+                    && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
+            })
+            .map(|s| s.cc.min_rtt_ms())
+            .fold(f64::INFINITY, f64::min)
+            .clamp(20.0, 800.0)
+    }
+
     pub fn is_udp_healthy_for_retx(&self, carrier_id: u32) -> bool {
         let g = self.inner.read();
         if g.udp_failover_active {

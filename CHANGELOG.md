@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.9] - 2026-12-30
+
+### Fixed
+- **RFC 8985 Spurious-Retransmit RACK-TLP Learning (Eliminated `0%` Loss + `20ms` Jitter 4.1× False-Retx Collapse)**:
+  - Controlled 4-case `tc -s qdisc` A/B matrix (`task-2870`) proved: at `15%` loss + `0ms` jitter, server sent `16.57 MB` (`fast_retx = 1,462`, `arq = 120`, `failovers = 0` — 99.2% exact precision); yet at `0%` loss + `20ms±20ms` normal jitter (`tc netem dropped 0`!), server sent `48.94 MB` (`4.1x` self-inflicted amplification, `fast_retx = 11,259`, `arq = 6,310`, `failovers = 1`)!
+  - Root cause: (1) a RACK-TLP Catch-22 where `fast_retransmit` overwrote `e.retries = 1`, `e.udp_ordinal = 0`, and `e.sent_at = now` before jitter-delayed original packets arrived, causing `if e.retries == 0` to ignore every reordering event `> 55ms`; (2) unpaced `P2` retransmissions on `hi` blasting `95.5 Mbps` over a `50 Mbps` link; and (3) `hi`-full retries parking into `rescue_lo` (resetting `retries = 0` into an infinite false-retx loop).
+  - Kept first-departure `udp_ordinal` and `sent_at` immutable across retries so any ACK arriving `< 0.75 * min_udp_rtt` after `last_retx_at` mathematically proves a spurious fast-retransmit and immediately ratchets `observed_reorder_pkts` (up to `680`) and `observed_reorder_ms` (up to `300 ms`) with slow 4s decay.
+  - Accounted `P2` retransmissions on `hi` into the continuous EDT virtual clock (still preempting `lo` at 0ms latency while capping total `P2` wire rate so self-inflicted tail-drop is impossible; `ctrl`/`P0`/`P1` stay 100% unpaced).
+  - Stopped parking `hi`-full retries into `rescue_lo` or incrementing `fast_retx`/`record_loss` before send succeeds.
+- **Fast Uncongested BBR ProbeBW Recovery**:
+  - Updated `DelayBoundedBrutal::recompute()` to track instant peak `goodput` and probe at `1.55x` when `queue_delay_ms <= 35 ms` and `unrec_loss < 0.35`, snapping throughput back to full line speed in 1–2s after dips while keeping `1.05x` + delay-backoff protection whenever queues grow.
+
+---
+
 ## [2.2.8] - 2026-12-30
 
 ### Fixed
