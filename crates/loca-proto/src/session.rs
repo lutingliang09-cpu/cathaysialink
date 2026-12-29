@@ -888,8 +888,14 @@ impl LocaSession {
                         let now = Instant::now();
                         let rate_bps =
                             (sess_tx.inner.pool.udp_pacing_rate_bps().max(2_500_000) as f64) * 1.18;
-                        let burst_slack =
-                            Duration::from_secs_f64((8_192.0 / rate_bps).min(0.004));
+                        // Time-based burst slack exceeds OS/Tokio timer-wheel granularity
+                        // (6ms on Linux 1ms tick; 20ms on Windows 15.6ms default tick) so pacing
+                        // smooths bursts without ever truncating credit or capping 100–500 Mbps speed!
+                        let burst_slack = if cfg!(windows) {
+                            Duration::from_millis(20)
+                        } else {
+                            Duration::from_millis(6)
+                        };
                         let floor = now.checked_sub(burst_slack).unwrap_or(now);
                         let cost_secs = (frame.encoded_len() as f64 / rate_bps).min(0.008);
                         next_lo_send_at =
