@@ -547,7 +547,7 @@ impl Router {
                     },
                     RoutingPreset::TikTokOnly => RouteDecision {
                         action: RouteAction::Direct,
-                        reason: "仅 TikTok 模式：未命中代理规则默认直连".into(),
+                        reason: "规则代理模式：未命中代理规则，走直连".into(),
                     },
                     RoutingPreset::BypassCn => {
                         if is_cn_ipv4(*ip) {
@@ -578,7 +578,7 @@ impl Router {
                 match rules.preset {
                     RoutingPreset::TikTokOnly => RouteDecision {
                         action: RouteAction::Direct,
-                        reason: "仅 TikTok 模式默认直连".into(),
+                        reason: "规则代理模式：默认直连".into(),
                     },
                     _ => RouteDecision {
                         action: RouteAction::Proxy,
@@ -630,12 +630,12 @@ impl Router {
                         if let Some(s) = match_static_suffix(&host, TIKTOK_SUFFIXES) {
                             RouteDecision {
                                 action: RouteAction::Proxy,
-                                reason: format!("命中 TikTok 海外专享规则 ({s})"),
+                                reason: format!("命中内置代理域名规则 ({s})"),
                             }
                         } else {
                             RouteDecision {
                                 action: RouteAction::Direct,
-                                reason: "仅 TikTok 模式：其余域名默认直连".into(),
+                                reason: "规则代理模式：其余域名走直连".into(),
                             }
                         }
                     }
@@ -643,7 +643,7 @@ impl Router {
                         if let Some(s) = match_static_suffix(&host, TIKTOK_SUFFIXES) {
                             return RouteDecision {
                                 action: RouteAction::Proxy,
-                                reason: format!("命中 TikTok 海外优先代理 ({s})"),
+                                reason: format!("命中海外代理域名规则 ({s})"),
                             };
                         }
                         if let Some(s) = match_static_suffix(&host, OVERSEAS_PROXY_SUFFIXES) {

@@ -356,14 +356,14 @@
 
     <div class="engine-bar">
       <div class="engine-pills" id="enginePills"></div>
-      <div style="font-size:12px;color:var(--muted);">改任意国家的住宅代理 IP 后，该国 10~60 台采集电脑零重启热生效</div>
+      <div style="font-size:12px;color:var(--muted);">修改线路出站配置后，对应在线客户端无需重启即热生效</div>
     </div>
 
     <!-- Tab 1: Country Lines -->
     <div id="tabLines">
       <div class="section-head">
-        <h2 style="font-size:17px;">国家/地区业务专线（每国独立到期 · 统一流量池 · 物理隔离住宅出站）</h2>
-        <button class="btn btn-primary" onclick="openLineModal(null)">➕ 新建国家线路</button>
+        <h2 style="font-size:17px;">区域专线（独立到期 · 统一流量计费 · 独立出站隔离）</h2>
+        <button class="btn btn-primary" onclick="openLineModal(null)">➕ 新建线路</button>
       </div>
       <div class="lines-grid" id="linesGrid"></div>
     </div>
@@ -490,7 +490,7 @@
 
     <div style="border-top:1px solid var(--border);margin:10px 0 12px;padding-top:12px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <span style="font-size:13px;font-weight:700;color:#93c5fd;">🏠 该国专属静态住宅 / 双 ISP 出站（绝不串号）</span>
+        <span style="font-size:13px;font-weight:700;color:#93c5fd;">🏠 该国独立静态住宅 / ISP 出口代理</span>
         <button class="btn btn-sm btn-green" onclick="testDraftOutbound()">🔍 测试真实出口 IP</button>
       </div>
       <div class="row3">
@@ -512,7 +512,7 @@
       <div id="draftTestMsg" style="font-size:12px;margin-top:2px;"></div>
     </div>
 
-    <div class="field"><label>备注（如负责小团队/机器编号）</label><input id="fNote" placeholder="如：沙特主播邀约 10 台 PC + 6 台 iPhone" /></div>
+    <div class="field"><label>备注（如负责团队/节点分组）</label><input id="fNote" placeholder="如：德区默认出口 / 独立住宅分组" /></div>
 
     <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;">
       <button class="btn" onclick="closeLineModal()">取消</button>
@@ -537,8 +537,8 @@
     </div>
 
     <div class="share-box">
-      <div style="font-weight:700;font-size:13px;color:#34d399;">📱 回家手机 Shadowrocket 订阅（VLESS-XHTTP-REALITY + Hy2 端口跳跃）</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">员工带 iPhone 回家用 Shadowrocket 扫下方二维码订阅，共享同一到期时间、流量池与同一住宅出口 IP</div>
+      <div style="font-weight:700;font-size:13px;color:#34d399;">📱 移动端订阅（VLESS-XHTTP-REALITY + Hy2 端口跳跃）</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">使用 Shadowrocket / Happ 扫描下方二维码导入，共享同一有效期、流量配额与出口线路</div>
       <div class="share-url" id="shSrSub"></div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <button class="btn btn-sm btn-green" onclick="copyText('shSrSub')">复制 Shadowrocket 订阅</button>

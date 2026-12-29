@@ -11,7 +11,7 @@ pub mod scheduler;
 pub mod session;
 pub mod uri;
 
-pub use carrier::{Carrier, CarrierHealth, CarrierKind, CarrierMetrics};
+pub use carrier::{Carrier, CarrierHealth, CarrierKind, CarrierMetrics, CarrierRole};
 pub use config::{
     CamouflageMode, EngineMode, NodeConfig, ProtocolTuning, UpstreamProxyConfig,
 };
@@ -20,8 +20,8 @@ pub use error::{ProtoError, Result};
 pub use fec::{AdaptiveFecConfig, SlidingWindowFecDecoder, SlidingWindowFecEncoder};
 pub use frame::{
     AckPayload, Frame, FrameFlags, FrameType, OpenStreamPayload, PingPayload, PongPayload,
-    TargetAddr, TargetKind, HEADER_LEN, MAX_DATAGRAM_FRAME_PAYLOAD, MAX_PAYLOAD_LEN,
-    PROTOCOL_VERSION,
+    SessionCtrlPayload, TargetAddr, TargetKind, WindowUpdatePayload, HEADER_LEN,
+    MAX_DATAGRAM_FRAME_PAYLOAD, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
 };
 pub use priority::{classify_traffic, Priority, PriorityQueue};
 pub use reorder::StreamReorderBuffer;

@@ -26,6 +26,7 @@ use crate::auth::{verify_multi_tenant, AuthToken, ReplayGuard, TenantKey, Tenant
 use crate::tls_camo::{
     build_client_tls_config_pinned, build_client_tls_config_webpki, build_server_tls_config,
 };
+use crate::udp_obfs::ObfsUdpSocket;
 
 /// Custom Quinn QUIC congestion controller backed directly by `loca_proto::DelayBoundedBrutal`.
 /// Prevents QUIC from collapsing under CN-163 evening-peak random loss while bounding queuing delay.
@@ -101,17 +102,19 @@ impl Controller for QuinnBrutalController {
     }
 }
 
-fn build_transport_config(cc_cfg: CongestionConfig) -> Arc<TransportConfig> {
+fn build_transport_config(cc_cfg: CongestionConfig, obfs_enabled: bool) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(DelayBoundedBrutalFactory::new(cc_cfg)));
     transport.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
-    // Sized cleanly below Unicom PPPoE 1480 / LTE 1420 MTU so 1228B data + 1279B FEC frames
-    // NEVER spill onto fallback reliable QUIC stream from packet #1!
-    transport.initial_mtu(1400);
+    // Sized cleanly below PPPoE 1480 / LTE 1420 MTU (accounting for 14B UDP obfs header when enabled)
+    // so 1228B data + 1279B FEC frames stay inside single datagrams with zero IP fragmentation.
+    let init_mtu = if obfs_enabled { 1360 } else { 1400 };
+    let upper_mtu = if obfs_enabled { 1400 } else { 1440 };
+    transport.initial_mtu(init_mtu);
     transport.min_mtu(1280);
     let mut mtu_disc = MtuDiscoveryConfig::default();
-    mtu_disc.upper_bound(1440);
+    mtu_disc.upper_bound(upper_mtu);
     transport.mtu_discovery_config(Some(mtu_disc));
     // Tight 256 KB datagram send buffer so `send_datagram_wait` applies smooth pacing backpressure
     // instead of buffering multi-MB bursts and silently dropping packets!
@@ -218,8 +221,8 @@ impl TurboUdpCarrier {
         })
     }
 
-    /// Connect client-side `TurboUdpCarrier` to `server_addr` (supports port hopping simply by
-    /// passing a different target port in `server_addr`!).
+    /// Connect client-side `TurboUdpCarrier` to `server_addr` (supports port hopping and optional
+    /// stateless BLAKE3 packet obfuscation via `obfs_key`).
     pub async fn connect_client(
         id: u32,
         server_addr: SocketAddr,
@@ -227,6 +230,7 @@ impl TurboUdpCarrier {
         master_key: [u8; 32],
         camo: &CamouflageMode,
         cc_cfg: CongestionConfig,
+        obfs_key: Option<[u8; 32]>,
         allow_insecure_cert_for_test: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (tls_cfg, sni) = match camo {
@@ -257,7 +261,7 @@ impl TurboUdpCarrier {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)?;
         let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(build_transport_config(cc_cfg));
+        client_cfg.transport_config(build_transport_config(cc_cfg, obfs_key.is_some()));
 
         let bind_addr: SocketAddr = if server_addr.is_ipv6() {
             "[::]:0".parse().unwrap()
@@ -265,12 +269,22 @@ impl TurboUdpCarrier {
             "0.0.0.0:0".parse().unwrap()
         };
         let std_sock = bind_tuned_udp_socket(bind_addr)?;
-        let mut endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            None,
-            std_sock,
-            Arc::new(TokioRuntime),
-        )?;
+        let mut endpoint = if let Some(key) = obfs_key {
+            let obfs_sock = ObfsUdpSocket::from_std(std_sock, key)?;
+            Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
+                None,
+                obfs_sock,
+                Arc::new(TokioRuntime),
+            )?
+        } else {
+            Endpoint::new(
+                EndpointConfig::default(),
+                None,
+                std_sock,
+                Arc::new(TokioRuntime),
+            )?
+        };
         endpoint.set_default_client_config(client_cfg);
 
         let conn = tokio::time::timeout(
@@ -381,24 +395,36 @@ impl Carrier for TurboUdpCarrier {
     }
 }
 
-/// Build a Quinn QUIC server endpoint using either real Cloudflare/ACME cert or self-signed cert.
+/// Build a Quinn QUIC server endpoint using either real ACME/CA cert or self-signed cert,
+/// with optional stateless BLAKE3 packet obfuscation (`obfs_key`).
 pub fn build_quic_server_endpoint(
     bind_addr: SocketAddr,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     cc_cfg: CongestionConfig,
+    obfs_key: Option<[u8; 32]>,
 ) -> anyhow::Result<Endpoint> {
     let tls_cfg = build_server_tls_config(certs, key, vec![b"h3".to_vec()])?;
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)?;
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server_cfg.transport_config(build_transport_config(cc_cfg));
+    server_cfg.transport_config(build_transport_config(cc_cfg, obfs_key.is_some()));
     let std_sock = bind_tuned_udp_socket(bind_addr)?;
-    let endpoint = Endpoint::new(
-        EndpointConfig::default(),
-        Some(server_cfg),
-        std_sock,
-        Arc::new(TokioRuntime),
-    )?;
+    let endpoint = if let Some(ok) = obfs_key {
+        let obfs_sock = ObfsUdpSocket::from_std(std_sock, ok)?;
+        Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            obfs_sock,
+            Arc::new(TokioRuntime),
+        )?
+    } else {
+        Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            std_sock,
+            Arc::new(TokioRuntime),
+        )?
+    };
     Ok(endpoint)
 }
 

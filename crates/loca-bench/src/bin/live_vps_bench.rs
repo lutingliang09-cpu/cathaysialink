@@ -57,7 +57,8 @@ async fn main() -> anyhow::Result<()> {
 
     let sid: u64 = rand::random::<u64>().max(1);
     let (session, _, _) = LocaSession::new(sid, SessionRole::Client, node.tuning.clone());
-    let mgr = ClientTransportManager::start(node.clone(), session.clone(), true);
+    let allow_insecure = !matches!(node.camouflage, loca_proto::CamouflageMode::OwnCert { .. });
+    let mgr = ClientTransportManager::start(node.clone(), session.clone(), allow_insecure);
 
     // Wait up to 6s for desired carriers to attach
     let t_wait = Instant::now();

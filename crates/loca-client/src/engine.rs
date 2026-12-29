@@ -473,12 +473,12 @@ impl LocaClientEngine {
             rt.router.update_preset(preset);
         }
         let label = match preset {
-            RoutingPreset::BypassCn => "绕过大陆 (GeoIP+GeoSite 直连)",
+            RoutingPreset::BypassCn => "绕过大陆",
             RoutingPreset::Global => "全局代理",
-            RoutingPreset::TikTokOnly => "仅 TikTok / 规则代理",
+            RoutingPreset::TikTokOnly => "规则代理",
             RoutingPreset::Direct => "全部直连",
         };
-        self.log("INFO", format!("分流模式已实时切换 -> {label}"));
+        self.log("INFO", format!("分流模式已切换: {label}"));
         Ok(())
     }
 
@@ -1141,7 +1141,7 @@ impl LocaClientEngine {
                 self.log(
                     "INFO",
                     format!(
-                        "已停止多国采集端口 :{} ({})",
+                        "已停止独立入站端口 :{} ({})",
                         running.binding.local_port, running.binding.label
                     ),
                 );
@@ -1199,7 +1199,7 @@ impl LocaClientEngine {
         self.log(
             "INFO",
             format!(
-                "已启动多国并发端口 :{} -> {} {}",
+                "已启动独立入站端口 :{} -> {} {}",
                 binding.local_port, binding.flag, binding.label
             ),
         );
@@ -1306,6 +1306,7 @@ impl LocaClientEngine {
                         master_key,
                         &node.camouflage,
                         node.tuning.congestion.clone(),
+                        node.effective_udp_obfs_key(),
                         false,
                     )
                     .await

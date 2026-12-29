@@ -318,7 +318,7 @@ fn routing_label(preset: RoutingPreset) -> &'static str {
     match preset {
         RoutingPreset::BypassCn => "绕过大陆",
         RoutingPreset::Global => "全局代理",
-        RoutingPreset::TikTokOnly => "仅 TikTok",
+        RoutingPreset::TikTokOnly => "规则代理",
         RoutingPreset::Direct => "全部直连",
     }
 }
@@ -435,7 +435,7 @@ pub fn run() {
                     let _ = window.hide();
                     engine_for_win.log(
                         "INFO",
-                        "主窗口已隐藏到系统托盘（CathaysiaLink 代理与采集仍在后台运行）",
+                        "主窗口已隐藏到系统托盘，代理服务保持后台运行",
                     );
                 }
             }
@@ -451,41 +451,41 @@ pub fn run() {
         })
         .setup(move |app| {
             // Rich V2rayN-style Windows System Tray menu
-            let show_i = MenuItem::with_id(app, "show", "显示 / 隐藏 CathaysiaLink", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "显示 / 隐藏窗口", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
 
-            let sys_on = MenuItem::with_id(app, "sys_proxy_on", "自动配置系统代理 (启用)", true, None::<&str>)?;
-            let sys_off = MenuItem::with_id(app, "sys_proxy_off", "清除系统代理 (关闭)", true, None::<&str>)?;
+            let sys_on = MenuItem::with_id(app, "sys_proxy_on", "开启系统代理", true, None::<&str>)?;
+            let sys_off = MenuItem::with_id(app, "sys_proxy_off", "关闭系统代理", true, None::<&str>)?;
             let sys_submenu = Submenu::with_items(app, "系统代理", true, &[&sys_on, &sys_off])?;
 
-            let rt_bypass = MenuItem::with_id(app, "route_bypass_cn", "绕过大陆 (推荐 · GeoIP+GeoSite)", true, None::<&str>)?;
+            let rt_bypass = MenuItem::with_id(app, "route_bypass_cn", "绕过大陆", true, None::<&str>)?;
             let rt_global = MenuItem::with_id(app, "route_global", "全局代理", true, None::<&str>)?;
-            let rt_tiktok = MenuItem::with_id(app, "route_tiktok", "仅 TikTok / 自定义规则代理", true, None::<&str>)?;
+            let rt_tiktok = MenuItem::with_id(app, "route_tiktok", "规则代理", true, None::<&str>)?;
             let rt_direct = MenuItem::with_id(app, "route_direct", "全部直连", true, None::<&str>)?;
             let route_submenu = Submenu::with_items(
                 app,
-                "自动分流模式",
+                "分流模式",
                 true,
                 &[&rt_bypass, &rt_global, &rt_tiktok, &rt_direct],
             )?;
 
-            let mode_tt = MenuItem::with_id(app, "mode_tiktok", "TikTok 采集与刷播优先", true, None::<&str>)?;
-            let mode_auto = MenuItem::with_id(app, "mode_auto", "晚高峰均衡极速 (双引擎)", true, None::<&str>)?;
-            let mode_tcp = MenuItem::with_id(app, "mode_tcp", "纯多路 TCP 隐匿 (抗 UDP QoS)", true, None::<&str>)?;
-            let mode_udp = MenuItem::with_id(app, "mode_udp", "极致低延迟 TurboUDP", true, None::<&str>)?;
+            let mode_tt = MenuItem::with_id(app, "mode_tiktok", "自适应优先", true, None::<&str>)?;
+            let mode_auto = MenuItem::with_id(app, "mode_auto", "双通道均衡", true, None::<&str>)?;
+            let mode_tcp = MenuItem::with_id(app, "mode_tcp", "仅多路 TCP", true, None::<&str>)?;
+            let mode_udp = MenuItem::with_id(app, "mode_udp", "仅 UDP", true, None::<&str>)?;
             let engine_submenu = Submenu::with_items(
                 app,
-                "传输引擎策略",
+                "传输模式",
                 true,
                 &[&mode_tt, &mode_auto, &mode_tcp, &mode_udp],
             )?;
 
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let start_i = MenuItem::with_id(app, "connect", "启动 / 重连当前线路", true, None::<&str>)?;
-            let stop_i = MenuItem::with_id(app, "disconnect", "断开连接并还原系统代理", true, None::<&str>)?;
-            let check_upd_i = MenuItem::with_id(app, "check_update", "检查新版本更新", true, None::<&str>)?;
+            let start_i = MenuItem::with_id(app, "connect", "连接", true, None::<&str>)?;
+            let stop_i = MenuItem::with_id(app, "disconnect", "断开连接", true, None::<&str>)?;
+            let check_upd_i = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
-            let quit_i = MenuItem::with_id(app, "quit", "完全退出 CathaysiaLink", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,

@@ -429,15 +429,18 @@ pub async fn accept_server_tcp_multi(
     let token = verified.token;
     let master_key = verified.master_key;
 
-    // Authenticated client! Relay genuine ServerHello burst from decoy_host so passive DPI
-    // observes an authentic TLS 1.3 certificate & ServerHello on the wire!
+    // Authenticated client! Relay the complete genuine ServerHello/EncryptedExtensions/Certificate
+    // handshake burst from decoy_host so passive DPI observes an authentic TLS 1.3 handshake
+    // without premature record truncation.
     if let Ok(Ok(mut decoy)) =
         tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&decoy_host)).await
     {
         if decoy.write_all(&first_rec).await.is_ok() {
-            for _ in 0..3 {
+            let mut saw_encrypted = false;
+            for _ in 0..8 {
+                let wait_ms = if saw_encrypted { 80 } else { 900 };
                 match tokio::time::timeout(
-                    Duration::from_millis(900),
+                    Duration::from_millis(wait_ms),
                     read_raw_tls_record(&mut decoy),
                 )
                 .await
@@ -447,7 +450,7 @@ pub async fn accept_server_tcp_multi(
                             anyhow::bail!("client disconnected during decoy relay");
                         }
                         if rec_type == 0x17 {
-                            break;
+                            saw_encrypted = true;
                         }
                     }
                     _ => break,
@@ -537,8 +540,14 @@ async fn serve_fallback_http<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     }
-    let resp = b"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: 137\r\n\r\n<!DOCTYPE html><html><head><title>Welcome</title></head><body><h1>Service Online</h1><p>Edge node operational.</p></body></html>";
-    let _ = stream.write_all(resp).await;
+    let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Welcome</title></head><body><h1>Welcome</h1><p>Service online.</p></body></html>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
     let _ = stream.shutdown().await;
 }
 

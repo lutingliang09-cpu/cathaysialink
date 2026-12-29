@@ -12,10 +12,11 @@ use tokio::net::{lookup_host, TcpStream};
 
 use loca_proto::{TargetAddr, UpstreamProxyConfig};
 
-const SOCKS5_POOL_TARGET: usize = 6;
-const SOCKS5_POOL_MAX_AGE: Duration = Duration::from_secs(18);
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
-const DNS_CACHE_MAX_ENTRIES: usize = 2048;
+const SOCKS5_POOL_TARGET: usize = 16;
+const SOCKS5_POOL_MAX_IDLE: usize = 24;
+const SOCKS5_POOL_MAX_AGE: Duration = Duration::from_secs(25);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
+const DNS_CACHE_MAX_ENTRIES: usize = 4096;
 
 struct Socks5PoolEntry {
     idle: Mutex<VecDeque<(TcpStream, Instant)>>,
@@ -129,11 +130,30 @@ fn get_or_create_socks5_entry(key: &str) -> Arc<Socks5PoolEntry> {
         .entry(key.to_string())
         .or_insert_with(|| {
             Arc::new(Socks5PoolEntry {
-                idle: Mutex::new(VecDeque::with_capacity(SOCKS5_POOL_TARGET + 2)),
+                idle: Mutex::new(VecDeque::with_capacity(SOCKS5_POOL_MAX_IDLE)),
                 refilling: AtomicUsize::new(0),
             })
         })
         .clone()
+}
+
+/// Proactively warm the authenticated SOCKS5 upstream pool when a session attaches so the very
+/// first burst of connections pays zero extra TCP+SOCKS5 auth RTTs.
+pub fn prewarm_upstream(up: &UpstreamProxyConfig) {
+    if !up.enabled || up.host.is_empty() {
+        return;
+    }
+    if !matches!(up.protocol.to_ascii_lowercase().as_str(), "socks5" | "socks" | "") {
+        return;
+    }
+    let key = socks5_pool_key(up);
+    let entry = get_or_create_socks5_entry(&key);
+    let current_len = {
+        let mut g = entry.idle.lock();
+        g.retain(|(_, ts)| ts.elapsed() < SOCKS5_POOL_MAX_AGE);
+        g.len()
+    };
+    spawn_socks5_refill(entry, up.clone(), current_len);
 }
 
 fn pop_prewarmed_socks5(entry: &Socks5PoolEntry) -> (Option<TcpStream>, usize) {
@@ -166,7 +186,7 @@ fn spawn_socks5_refill(entry: Arc<Socks5PoolEntry>, up: UpstreamProxyConfig, cur
         tokio::spawn(async move {
             if let Ok(sock) = connect_and_auth_socks5(&up_c).await {
                 let mut g = e_c.idle.lock();
-                if g.len() < SOCKS5_POOL_TARGET + 2 {
+                if g.len() < SOCKS5_POOL_MAX_IDLE {
                     g.push_back((sock, Instant::now()));
                 }
             }

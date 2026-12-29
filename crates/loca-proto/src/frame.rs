@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ProtoError, Result};
 use crate::priority::Priority;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 /// 1 (ver/prio/flags) + 1 (type) + 8 (session_id) + 4 (stream_id)
 /// + 8 (frame_seq) + 4 (stream_seq) + 2 (payload_len) = 28 bytes.
 pub const HEADER_LEN: usize = 28;
-/// Sized cleanly below Unicom PPPoE 1480 / LTE 1420 MTU after QUIC/TLS + UDP/IP overhead.
+/// Sized cleanly below PPPoE 1480 / LTE 1420 MTU after QUIC + UDP obfs + IP overhead.
 pub const MAX_PAYLOAD_LEN: usize = 1200;
-/// Maximum payload for encapsulated UDP datagram frames (accommodates 1280-1500B QUIC/EDNS0 packets
-/// + `TargetAddr` header without ever triggering `PayloadTooLarge` carrier eviction!).
+/// Maximum payload for encapsulated UDP datagram frames (accommodates 1280-1500B EDNS0/UDP packets
+/// + `TargetAddr` header without ever triggering `PayloadTooLarge` carrier eviction).
 pub const MAX_DATAGRAM_FRAME_PAYLOAD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,10 @@ pub enum FrameType {
     Pong = 0x07,
     FecRepair = 0x08,
     MigrateHint = 0x09,
+    /// Per-stream receive-window credit replenishment (u32 delta bytes).
+    WindowUpdate = 0x0A,
+    /// Session-level control / mode synchronization between client and server.
+    SessionCtrl = 0x0B,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -44,6 +48,8 @@ impl TryFrom<u8> for FrameType {
             0x07 => Ok(Self::Pong),
             0x08 => Ok(Self::FecRepair),
             0x09 => Ok(Self::MigrateHint),
+            0x0A => Ok(Self::WindowUpdate),
+            0x0B => Ok(Self::SessionCtrl),
             other => Err(ProtoError::UnknownFrameType(other)),
         }
     }
@@ -522,6 +528,57 @@ impl PongPayload {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowUpdatePayload {
+    /// Monotonic cumulative maximum stream byte offset permitted by receiver (RFC 9000 MAX_STREAM_DATA).
+    /// Idempotent and immune to duplicate/reordered/dropped control frames.
+    pub max_stream_data: u64,
+}
+
+impl WindowUpdatePayload {
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::with_capacity(8);
+        out.put_u64(self.max_stream_data);
+        out.freeze()
+    }
+
+    pub fn decode(mut buf: Bytes) -> Result<Self> {
+        if buf.remaining() < 8 {
+            return Err(ProtoError::MalformedPayload("short window update".into()));
+        }
+        Ok(Self {
+            max_stream_data: buf.get_u64(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCtrlPayload {
+    /// Wire code for `EngineMode`: 0=AutoAdaptive, 1=TikTokLivePriority(LowLatency), 2=MultiTcpStealth, 3=UdpTurbo
+    pub engine_mode: u8,
+    /// Wire code for `CarrierRole`: 0=Bidirectional, 1=ControlUplinkOnly, 2=BulkDownlinkOnly
+    pub carrier_role: u8,
+}
+
+impl SessionCtrlPayload {
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::with_capacity(2);
+        out.put_u8(self.engine_mode);
+        out.put_u8(self.carrier_role);
+        out.freeze()
+    }
+
+    pub fn decode(mut buf: Bytes) -> Result<Self> {
+        if buf.remaining() < 2 {
+            return Err(ProtoError::MalformedPayload("short session ctrl".into()));
+        }
+        Ok(Self {
+            engine_mode: buf.get_u8(),
+            carrier_role: buf.get_u8(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,5 +686,24 @@ mod tests {
         let mut buf = BytesMut::from(encoded.as_ref());
         let decoded = Frame::try_decode_from_buf(&mut buf).unwrap().unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn v2_window_update_and_session_ctrl_roundtrip() {
+        let wu = WindowUpdatePayload {
+            max_stream_data: 4 * 1024 * 1024 + 512 * 1024,
+        };
+        let f_wu = Frame::new(FrameType::WindowUpdate, Priority::P0, 1, 7, 0, 0, wu.encode());
+        let d_wu = Frame::decode(f_wu.encode().unwrap()).unwrap();
+        assert_eq!(d_wu.version, 2);
+        assert_eq!(WindowUpdatePayload::decode(d_wu.payload).unwrap(), wu);
+
+        let sc = SessionCtrlPayload {
+            engine_mode: 2,
+            carrier_role: 1,
+        };
+        let f_sc = Frame::new(FrameType::SessionCtrl, Priority::P0, 1, 0, 0, 0, sc.encode());
+        let d_sc = Frame::decode(f_sc.encode().unwrap()).unwrap();
+        assert_eq!(SessionCtrlPayload::decode(d_sc.payload).unwrap(), sc);
     }
 }
