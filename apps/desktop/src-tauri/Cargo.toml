@@ -2,7 +2,7 @@
 name = "cathaysialink"
 version = "2.2.0"
 edition = "2021"
-description = "CathaysiaLink (CYL) 鈥?Cross-border MCN multi-country high-throughput proxy desktop client"
+description = "CathaysiaLink (CYL) — Cross-border MCN multi-country high-throughput proxy desktop client"
 
 [lib]
 name = "cathaysialink_lib"

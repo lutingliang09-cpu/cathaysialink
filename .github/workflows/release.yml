@@ -18,12 +18,16 @@ jobs:
         run: |
           set -euo pipefail
           VER="$(tr -d '[:space:]' < VERSION)"
+          echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
           MAJMIN="$(echo "$VER" | cut -d. -f1-2)"
-          grep -qE "^version = \"$VER\"$" Cargo.toml
-          grep -q "\"version\": \"$VER\"" apps/desktop/package.json
-          grep -qE "^version = \"$VER\"$" apps/desktop/src-tauri/Cargo.toml
-          grep -q "\"version\": \"$VER\"" apps/desktop/src-tauri/tauri.conf.json
-          grep -q "CathaysiaLink v$MAJMIN" crates/loca-server/src/panel_ui.html
+          grep -Fqx "version = \"$VER\"" Cargo.toml
+          grep -Fq "\"version\": \"$VER\"" apps/desktop/package.json
+          grep -Fqx "version = \"$VER\"" apps/desktop/src-tauri/Cargo.toml
+          grep -Fq "\"version\": \"$VER\"" apps/desktop/src-tauri/tauri.conf.json
+          grep -Fq "current_version ?? \"$VER\"" apps/desktop/src/App.tsx
+          grep -Fq "CYL v$MAJMIN" crates/loca-server/src/panel_ui.html
+          grep -Fq "CathaysiaLink v$MAJMIN" crates/loca-server/src/panel_ui.html
+          grep -Fq "placeholder=\"例如 $VER\"" crates/loca-server/src/panel_ui.html
           echo "CI_VERSION_SYNC_OK: v$VER"
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust workspace unit tests

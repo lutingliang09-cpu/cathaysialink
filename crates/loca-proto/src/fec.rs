@@ -549,109 +549,156 @@ impl SlidingWindowFecDecoder {
                 continue;
             }
 
-            // General multi-erasure GF(2^8) Gaussian elimination for 2..=16 simultaneous burst losses
-            // (handles interleaved 2-lane bursts of 6..=12 consecutive packets in 0 extra RTT!).
-            let mut unknown_set: BTreeMap<u64, usize> = BTreeMap::new();
-            for rep in &self.repairs {
-                for (_, seq) in rep.member_offsets() {
-                    if !self.known_sources.contains_key(&seq) {
-                        let next_col = unknown_set.len();
-                        unknown_set.entry(seq).or_insert(next_col);
-                    }
-                }
-            }
-            let num_unknowns = unknown_set.len();
-            if num_unknowns >= 2 && num_unknowns <= 16 && self.repairs.len() >= num_unknowns {
-                let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(self.repairs.len());
-                let mut max_rhs_len = 0usize;
-                for rep in &self.repairs {
-                    let mut coeff_row = vec![0u8; num_unknowns];
-                    let mut rhs = rep.coded.clone();
-                    for (off, seq) in rep.member_offsets() {
-                        let c = fec_coeff(rep.seed, off);
-                        if let Some(src) = self.known_sources.get(&seq) {
-                            if rhs.len() < src.len() {
-                                rhs.resize(src.len(), 0);
-                            }
-                            for (dst, &b) in rhs.iter_mut().zip(src.iter()) {
-                                *dst ^= gf_mul(c, b);
-                            }
-                        } else if let Some(&col) = unknown_set.get(&seq) {
-                            coeff_row[col] = c;
-                        }
-                    }
-                    max_rhs_len = max_rhs_len.max(rhs.len());
-                    rows.push((coeff_row, rhs));
-                }
-                for (_, rhs) in &mut rows {
-                    rhs.resize(max_rhs_len, 0);
-                }
-
-                // Gauss-Jordan elimination over GF(2^8)
-                let num_rows = rows.len();
-                let mut pivot_row = 0usize;
-                for col in 0..num_unknowns {
-                    let Some(found) = (pivot_row..num_rows).find(|&r| rows[r].0[col] != 0) else {
-                        continue;
-                    };
-                    rows.swap(pivot_row, found);
-                    let inv = gf_inv(rows[pivot_row].0[col]);
-                    for c in &mut rows[pivot_row].0[col..] {
-                        *c = gf_mul(*c, inv);
-                    }
-                    for b in &mut rows[pivot_row].1 {
-                        *b = gf_mul(*b, inv);
-                    }
-                    for r in 0..num_rows {
-                        if r == pivot_row {
-                            continue;
-                        }
-                        let factor = rows[r].0[col];
-                        if factor == 0 {
-                            continue;
-                        }
-                        let (p_coeff, p_rhs) = rows[pivot_row].clone();
-                        for (dst, &src) in rows[r].0[col..].iter_mut().zip(p_coeff[col..].iter()) {
-                            *dst ^= gf_mul(factor, src);
-                        }
-                        for (dst, &src) in rows[r].1.iter_mut().zip(p_rhs.iter()) {
-                            *dst ^= gf_mul(factor, src);
-                        }
-                    }
-                    pivot_row += 1;
-                    if pivot_row == num_rows {
-                        break;
-                    }
-                }
-
-                // Extract any uniquely solved variable (row with exactly 1 non-zero coeff)
-                let col_to_seq: Vec<u64> = {
-                    let mut v = vec![0u64; num_unknowns];
-                    for (&seq, &col) in &unknown_set {
-                        v[col] = seq;
-                    }
-                    v
-                };
-                for (coeffs, rhs) in rows {
-                    let nonzeros: Vec<usize> = coeffs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(c, &val)| (val != 0).then_some(c))
+            // Connected-component GF(2^8) Gaussian elimination (2..=12 unknowns per independent
+            // component): ensures an unsolvable burst or stale repair on Lane 1 NEVER blocks
+            // solving a solvable burst on Lane 0, and prevents global >16 cutoff!
+            let repair_unknowns: Vec<(usize, Vec<u64>)> = self
+                .repairs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, rep)| {
+                    let miss: Vec<u64> = rep
+                        .member_offsets()
+                        .filter_map(|(_, seq)| (!self.known_sources.contains_key(&seq)).then_some(seq))
                         .collect();
-                    if nonzeros.len() == 1 {
-                        let col = nonzeros[0];
-                        let inv = gf_inv(coeffs[col]);
-                        let mut solved = rhs;
-                        if inv != 1 {
-                            for b in &mut solved {
-                                *b = gf_mul(*b, inv);
+                    (miss.len() >= 2).then_some((idx, miss))
+                })
+                .collect();
+
+            if !repair_unknowns.is_empty() {
+                let n = repair_unknowns.len();
+                let mut visited = vec![false; n];
+                let mut seq_to_repairs: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+                for (ri, (_, miss)) in repair_unknowns.iter().enumerate() {
+                    for &s in miss {
+                        seq_to_repairs.entry(s).or_default().push(ri);
+                    }
+                }
+
+                for start in 0..n {
+                    if visited[start] {
+                        continue;
+                    }
+                    // BFS connected component of repairs sharing missing source sequences
+                    let mut queue = VecDeque::new();
+                    let mut comp_repairs = Vec::new();
+                    let mut unknown_set: BTreeMap<u64, usize> = BTreeMap::new();
+                    visited[start] = true;
+                    queue.push_back(start);
+                    while let Some(cur) = queue.pop_front() {
+                        comp_repairs.push(repair_unknowns[cur].0);
+                        for &s in &repair_unknowns[cur].1 {
+                            if !unknown_set.contains_key(&s) {
+                                let col = unknown_set.len();
+                                unknown_set.insert(s, col);
+                            }
+                            if let Some(nbrs) = seq_to_repairs.get(&s) {
+                                for &nb in nbrs {
+                                    if !visited[nb] {
+                                        visited[nb] = true;
+                                        queue.push_back(nb);
+                                    }
+                                }
                             }
                         }
-                        let seq = col_to_seq[col];
-                        if !self.known_sources.contains_key(&seq) {
-                            if let Some(frame) = self.extract_recovered(seq, solved)? {
-                                recovered_frames.push(frame);
-                                progress = true;
+                    }
+
+                    let num_unknowns = unknown_set.len();
+                    if num_unknowns < 2 || num_unknowns > 12 || comp_repairs.len() < num_unknowns {
+                        continue;
+                    }
+
+                    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(comp_repairs.len());
+                    let mut max_rhs_len = 0usize;
+                    for &ridx in &comp_repairs {
+                        let rep = &self.repairs[ridx];
+                        let mut coeff_row = vec![0u8; num_unknowns];
+                        let mut rhs = rep.coded.clone();
+                        for (off, seq) in rep.member_offsets() {
+                            let c = fec_coeff(rep.seed, off);
+                            if let Some(src) = self.known_sources.get(&seq) {
+                                if rhs.len() < src.len() {
+                                    rhs.resize(src.len(), 0);
+                                }
+                                for (dst, &b) in rhs.iter_mut().zip(src.iter()) {
+                                    *dst ^= gf_mul(c, b);
+                                }
+                            } else if let Some(&col) = unknown_set.get(&seq) {
+                                coeff_row[col] = c;
+                            }
+                        }
+                        max_rhs_len = max_rhs_len.max(rhs.len());
+                        rows.push((coeff_row, rhs));
+                    }
+                    for (_, rhs) in &mut rows {
+                        rhs.resize(max_rhs_len, 0);
+                    }
+
+                    // Gauss-Jordan elimination over GF(2^8) for this isolated component
+                    let num_rows = rows.len();
+                    let mut pivot_row = 0usize;
+                    for col in 0..num_unknowns {
+                        let Some(found) = (pivot_row..num_rows).find(|&r| rows[r].0[col] != 0) else {
+                            continue;
+                        };
+                        rows.swap(pivot_row, found);
+                        let inv = gf_inv(rows[pivot_row].0[col]);
+                        for c in &mut rows[pivot_row].0[col..] {
+                            *c = gf_mul(*c, inv);
+                        }
+                        for b in &mut rows[pivot_row].1 {
+                            *b = gf_mul(*b, inv);
+                        }
+                        for r in 0..num_rows {
+                            if r == pivot_row {
+                                continue;
+                            }
+                            let factor = rows[r].0[col];
+                            if factor == 0 {
+                                continue;
+                            }
+                            let (p_coeff, p_rhs) = rows[pivot_row].clone();
+                            for (dst, &src) in rows[r].0[col..].iter_mut().zip(p_coeff[col..].iter()) {
+                                *dst ^= gf_mul(factor, src);
+                            }
+                            for (dst, &src) in rows[r].1.iter_mut().zip(p_rhs.iter()) {
+                                *dst ^= gf_mul(factor, src);
+                            }
+                        }
+                        pivot_row += 1;
+                        if pivot_row == num_rows {
+                            break;
+                        }
+                    }
+
+                    let col_to_seq: Vec<u64> = {
+                        let mut v = vec![0u64; num_unknowns];
+                        for (&seq, &col) in &unknown_set {
+                            v[col] = seq;
+                        }
+                        v
+                    };
+                    for (coeffs, rhs) in rows {
+                        let nonzeros: Vec<usize> = coeffs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(c, &val)| (val != 0).then_some(c))
+                            .collect();
+                        if nonzeros.len() == 1 {
+                            let col = nonzeros[0];
+                            let inv = gf_inv(coeffs[col]);
+                            let mut solved = rhs;
+                            if inv != 1 {
+                                for b in &mut solved {
+                                    *b = gf_mul(*b, inv);
+                                }
+                            }
+                            let seq = col_to_seq[col];
+                            if !self.known_sources.contains_key(&seq) {
+                                if let Some(frame) = self.extract_recovered(seq, solved)? {
+                                    recovered_frames.push(frame);
+                                    progress = true;
+                                }
                             }
                         }
                     }
@@ -836,6 +883,63 @@ mod tests {
             recovered_seqs,
             vec![8, 9, 10, 11, 12, 13],
             "interleaved FEC must recover entire 6-packet consecutive burst"
+        );
+    }
+
+    #[test]
+    fn connected_component_decoder_solves_lane0_even_when_lane1_is_unsolvable() {
+        let mut enc = SlidingWindowFecEncoder::new(AdaptiveFecConfig {
+            enabled: true,
+            max_redundancy: 0.35,
+            min_loss_trigger: 0.005,
+            window_size: 20,
+            protect_p0_proactively: true,
+        });
+        let mut dec = SlidingWindowFecDecoder::new(128);
+        let mut repair_seq = 120_000;
+
+        let sources: Vec<Frame> = (1..=20)
+            .map(|seq| {
+                let data = vec![(seq & 0xFF) as u8; 100];
+                Frame::new(
+                    FrameType::StreamData,
+                    Priority::P2,
+                    99,
+                    7,
+                    seq,
+                    seq as u32,
+                    Bytes::from(data),
+                )
+            })
+            .collect();
+
+        let mut repairs = Vec::new();
+        for f in &sources {
+            repairs.extend(
+                enc.on_source_frame(f, 0.25, &mut || {
+                    repair_seq += 1;
+                    repair_seq
+                })
+                .unwrap(),
+            );
+        }
+        repairs.extend(enc.flush_staggered_repairs(std::time::Duration::ZERO));
+
+        // Drop 2 odd seqs (Lane 0: 5, 7 -> solvable!) AND 7 even seqs (Lane 1: 2,4,6,8,10,12,14 -> unsolvable!)
+        let mut recovered = Vec::new();
+        for f in &sources {
+            if matches!(f.frame_seq, 5 | 7 | 2 | 4 | 6 | 8 | 10 | 12 | 14) {
+                continue;
+            }
+            recovered.extend(dec.on_source_frame(f).unwrap());
+        }
+        for r in &repairs {
+            recovered.extend(dec.on_repair_frame(r).unwrap());
+        }
+        let rec_seqs: Vec<u64> = recovered.iter().map(|f| f.frame_seq).collect();
+        assert!(
+            rec_seqs.contains(&5) && rec_seqs.contains(&7),
+            "solvable Lane 0 erasures (5, 7) must still recover even when Lane 1 has unsolvable burst; got {rec_seqs:?}"
         );
     }
 }

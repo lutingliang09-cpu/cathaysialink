@@ -134,7 +134,7 @@ impl DelayBoundedBrutal {
         if rx_goodput_bps < 128_000 {
             return;
         }
-        let capped = rx_goodput_bps.min(self.cfg.target_bps * 2);
+        let capped = rx_goodput_bps.min(self.cfg.target_bps);
         if !self.delivery_measured {
             self.delivery_measured = true;
             self.delivery_rate_bps = capped;

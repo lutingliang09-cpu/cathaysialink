@@ -21,7 +21,17 @@ if (-not (Test-Path $VersionFile)) {
     throw "Missing single-source VERSION file at $VersionFile"
 }
 
-$current = (Get-Content $VersionFile -Raw).Trim()
+function Read-Utf8([string]$Path) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    return [System.IO.File]::ReadAllText($Path, $utf8NoBom)
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
+}
+
+$current = (Read-Utf8 $VersionFile).Trim()
 if ($current -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid SemVer in VERSION file: '$current'"
 }
@@ -50,16 +60,6 @@ if ($target -notmatch '^(\d+\.\d+)\.\d+') {
     throw "Failed to extract major.minor from '$target'"
 }
 $majorMinor = $Matches[1]
-
-function Read-Utf8([string]$Path) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    return [System.IO.File]::ReadAllText($Path, $utf8NoBom)
-}
-
-function Write-Utf8NoBom([string]$Path, [string]$Text) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
-}
 
 $targets = @(
     @{
@@ -94,12 +94,12 @@ $targets = @(
     },
     @{
         Rel = "crates\loca-server\src\panel_ui.html"
-        CheckRe = 'CathaysiaLink v' + [regex]::Escape($majorMinor)
+        CheckRe = '(?s)CYL v' + [regex]::Escape($majorMinor) + '.*CathaysiaLink v' + [regex]::Escape($majorMinor) + '.*placeholder="例如 ' + [regex]::Escape($target) + '"'
         Replace = {
             param($c)
             $x = [regex]::Replace($c, '(CYL v)\d+\.\d+', "`${1}$majorMinor")
             $x = [regex]::Replace($x, '(CathaysiaLink v)\d+\.\d+', "`${1}$majorMinor")
-            $x = [regex]::Replace($x, '(placeholder="例如 )\d+\.\d+\.\d+(")', "`${1}$target`${2}")
+            $x = [regex]::Replace($x, '(placeholder="例如 )\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(")', "`${1}$target`${3}")
             return $x
         }
     }

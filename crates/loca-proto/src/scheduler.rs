@@ -489,17 +489,44 @@ impl CarrierPool {
         }
         let now = Instant::now();
         let mut g = self.inner.write();
-        if let Some(slot) = g.slots.get_mut(&carrier_id) {
-            slot.cc.on_rx_feedback(rx_goodput_bps, now);
-        }
-        // Also anchor any active TurboUdp carrier when ACKs return via a separate clean TCP lane
+        // Apply receiver-measured goodput ONCE to active TurboUdp carrier(s) (never double-applying
+        // when ACK arrived over UDP, and never polluting metered ControlUplinkOnly carriers).
+        let mut applied_any_udp = false;
         for slot in g.slots.values_mut() {
             if slot.carrier.kind() == CarrierKind::TurboUdp
+                && slot.role != CarrierRole::ControlUplinkOnly
                 && !matches!(slot.health, CarrierHealth::Dead | CarrierHealth::Draining)
             {
                 slot.cc.on_rx_feedback(rx_goodput_bps, now);
+                applied_any_udp = true;
             }
         }
+        if !applied_any_udp {
+            if let Some(slot) = g.slots.get_mut(&carrier_id) {
+                if slot.role != CarrierRole::ControlUplinkOnly {
+                    slot.cc.on_rx_feedback(rx_goodput_bps, now);
+                }
+            }
+        }
+    }
+
+    pub fn active_udp_carrier_id(&self) -> Option<u32> {
+        let g = self.inner.read();
+        if g.udp_failover_active {
+            return None;
+        }
+        g.slots
+            .values()
+            .filter(|s| {
+                s.carrier.kind() == CarrierKind::TurboUdp
+                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+            })
+            .min_by(|a, b| {
+                let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|s| s.carrier.id())
     }
 
     pub fn udp_pacing_rate_bps(&self) -> u64 {
@@ -530,16 +557,18 @@ impl CarrierPool {
                     ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|s| {
+                    // Allow full pulse-storm SRTT up to 2,200ms and jitter up to 400ms so adaptive
+                    // ARQ RTO scales cleanly past 1,500-1,750ms evening waves without false firing!
                     let srtt = s
                         .carrier
                         .transport_rtt_ms()
                         .unwrap_or_else(|| s.cc.srtt_ms())
-                        .clamp(15.0, 500.0);
-                    let jit = s.cc.jitter_ms().clamp(5.0, 120.0);
+                        .clamp(15.0, 2_200.0);
+                    let jit = s.cc.jitter_ms().clamp(5.0, 400.0);
                     (srtt, jit)
                 })
         };
-        udp_sample.unwrap_or_else(|| (self.fastest_srtt_ms().clamp(20.0, 400.0), 20.0))
+        udp_sample.unwrap_or_else(|| (self.fastest_srtt_ms().clamp(20.0, 2_200.0), 20.0))
     }
 
     pub fn is_udp_healthy_for_retx(&self, carrier_id: u32) -> bool {
@@ -638,7 +667,11 @@ impl CarrierPool {
                 if now >= until {
                     slot.throttled_until = None;
                     slot.cc.clear_stale_throttle(now);
-                    slot.health = CarrierHealth::Active;
+                    slot.health = match slot.cc.qos_status(now) {
+                        QosStatus::Healthy => CarrierHealth::Active,
+                        QosStatus::Congested => CarrierHealth::Degraded,
+                        QosStatus::Throttled => CarrierHealth::Active,
+                    };
                     return;
                 } else {
                     slot.health = CarrierHealth::Throttled;
@@ -1090,7 +1123,7 @@ impl CarrierPool {
                     .unwrap_or_else(|| s.cc.srtt_ms())
             })
             .fold(f64::INFINITY, f64::min)
-            .min(500.0)
+            .min(2_200.0)
     }
 
     pub fn snapshot(&self) -> CarrierSnapshot {

@@ -802,27 +802,51 @@ impl LocaSession {
         self.inner.tx_carrier_ready.notify_one();
 
         // Dedicated per-carrier biased priority TX writer task (ctrl > hi > lo)
-        // On TurboUDP, smooth token-bucket pacing on `lo` eliminates micro-bursts that trigger
-        // ISP BRAS tail-drop waves, while `ctrl`/`hi` (ACK/P0/P1) transmit with 0ms pacing delay!
+        // On TurboUDP, true Earliest-Departure-Time (EDT) pacing on `lo` smooths micro-bursts
+        // across all speeds (2–500 Mbps) while `select!` lets `ctrl`/`hi` preempt with 0ms delay!
         let sess_tx = self.clone();
         let c_tx = carrier.clone();
         tokio::spawn(async move {
             let mut batch: Vec<Frame> = Vec::with_capacity(14);
-            let mut pace_tokens: f64 = 24.0 * 1024.0;
-            let mut last_pace_refill = Instant::now();
+            let mut next_lo_send_at = Instant::now();
             loop {
                 if sess_tx.is_closed() {
                     break;
                 }
-                let next_item = tokio::select! {
-                    biased;
-                    Some(f) = ctrl_rx.recv() => Some((true, f)),
-                    Some(f) = hi_rx.recv() => Some((true, f)),
-                    Some(f) = lo_rx.recv() => {
-                        sess_tx.inner.tx_carrier_ready.notify_one();
-                        Some((false, f))
+                let next_item = if carrier_kind == CarrierKind::TurboUdp {
+                    let now = Instant::now();
+                    if now >= next_lo_send_at {
+                        tokio::select! {
+                            biased;
+                            Some(f) = ctrl_rx.recv() => Some((true, f)),
+                            Some(f) = hi_rx.recv() => Some((true, f)),
+                            Some(f) = lo_rx.recv() => {
+                                sess_tx.inner.tx_carrier_ready.notify_one();
+                                Some((false, f))
+                            }
+                            else => None,
+                        }
+                    } else {
+                        let wake = tokio::time::Instant::from_std(next_lo_send_at);
+                        tokio::select! {
+                            biased;
+                            Some(f) = ctrl_rx.recv() => Some((true, f)),
+                            Some(f) = hi_rx.recv() => Some((true, f)),
+                            _ = tokio::time::sleep_until(wake) => continue,
+                            else => None,
+                        }
                     }
-                    else => None,
+                } else {
+                    tokio::select! {
+                        biased;
+                        Some(f) = ctrl_rx.recv() => Some((true, f)),
+                        Some(f) = hi_rx.recv() => Some((true, f)),
+                        Some(f) = lo_rx.recv() => {
+                            sess_tx.inner.tx_carrier_ready.notify_one();
+                            Some((false, f))
+                        }
+                        else => None,
+                    }
                 };
                 let Some((is_urgent, frame)) = next_item else {
                     break;
@@ -858,32 +882,18 @@ impl LocaSession {
                         break;
                     }
                 } else {
-                    // Smooth application-layer token-bucket pacing on TurboUDP bulk (`lo`) frames:
-                    // keeps datagram emission smooth instead of dumping 128-packet spikes into ISP queues!
+                    // Advance continuous virtual EDT clock for bulk (`lo`) datagrams only;
+                    // `ctrl` and `hi` bypass pacing completely (0ms latency for ACK/P0/P1/retx!).
                     if !is_urgent {
                         let now = Instant::now();
-                        let dt = now.saturating_duration_since(last_pace_refill).as_secs_f64();
-                        last_pace_refill = now;
-                        // 1.18x slight headroom over CC pacing rate so we smooth micro-bursts
-                        // without ever starving Quinn's inner BDP window.
                         let rate_bps =
                             (sess_tx.inner.pool.udp_pacing_rate_bps().max(2_500_000) as f64) * 1.18;
-                        let burst_cap = (rate_bps * 0.004).clamp(16.0 * 1024.0, 48.0 * 1024.0);
-                        pace_tokens = (pace_tokens + dt * rate_bps).min(burst_cap);
-                        let cost = frame.encoded_len() as f64;
-                        if pace_tokens < cost {
-                            let wait_secs = ((cost - pace_tokens) / rate_bps).min(0.004);
-                            if wait_secs >= 0.0005 {
-                                tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
-                                let after = Instant::now();
-                                let dt2 = after
-                                    .saturating_duration_since(last_pace_refill)
-                                    .as_secs_f64();
-                                last_pace_refill = after;
-                                pace_tokens = (pace_tokens + dt2 * rate_bps).min(burst_cap);
-                            }
-                        }
-                        pace_tokens = (pace_tokens - cost).max(-cost);
+                        let burst_slack =
+                            Duration::from_secs_f64((8_192.0 / rate_bps).min(0.004));
+                        let floor = now.checked_sub(burst_slack).unwrap_or(now);
+                        let cost_secs = (frame.encoded_len() as f64 / rate_bps).min(0.008);
+                        next_lo_send_at =
+                            next_lo_send_at.max(floor) + Duration::from_secs_f64(cost_secs);
                     }
                     if let Err(err) = c_tx.send_frame(frame).await {
                         if matches!(err, ProtoError::PayloadTooLarge(_, _)) {
@@ -1562,12 +1572,20 @@ impl LocaSession {
         };
 
         // Zero-Stall P0 / P1 Dual-Path Racing:
-        // Simultaneously race P0 signaling (OpenStream/TLS/API) and P1 Fast-Start interactive
-        // chunks on the opposite carrier kind (e.g., primary StealthTCP + race TurboUDP) so
-        // every TikTok room open / live switch completes in `min(RTT_UDP, RTT_TCP)` with 0% drop stall!
+        // Simultaneously race ALL P0 signaling (OpenStream/TLS/API) AND the first 128 KiB of
+        // P1 stream startup (TikTok room info, FLV/HLS headers & first keyframe) across both
+        // StealthTCP and TurboUDP for `min(RTT_UDP, RTT_TCP)` with 0% drop stall — without
+        // loading full 1 MiB bulk startups onto the clean TCP P0 lane!
+        let p1_startup_eligible = prio == Priority::P1
+            && self
+                .inner
+                .streams
+                .get(&frame.stream_id)
+                .map(|st| st.tx_bytes_transferred.load(Ordering::Relaxed) <= 128 * 1024)
+                .unwrap_or(false);
         let race_partner = if is_reliable_tracked
             && self.inner.tuning.lock().tail_hedging
-            && matches!(prio, Priority::P0 | Priority::P1)
+            && (prio == Priority::P0 || p1_startup_eligible)
         {
             self.inner
                 .pool
@@ -1653,6 +1671,23 @@ impl LocaSession {
             }
         });
         let Some(tx) = tx_opt else {
+            return Err((true, frame));
+        };
+        match tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(f)) => Err((false, f)),
+            Err(mpsc::error::TrySendError::Closed(f)) => Err((true, f)),
+        }
+    }
+
+    /// Send an urgent retransmission directly onto `carrier_id`'s `hi` lane (bypasses `lo` pacing
+    /// so lost-packet repairs leap ahead of fresh P2 traffic and heal reorder gaps immediately).
+    fn try_send_via_carrier_hi(
+        &self,
+        carrier_id: u32,
+        frame: Frame,
+    ) -> std::result::Result<(), (bool, Frame)> {
+        let Some(tx) = self.inner.carrier_tx.get(&carrier_id).map(|r| r.value().hi.clone()) else {
             return Err((true, frame));
         };
         match tx.try_send(frame) {
@@ -1754,20 +1789,15 @@ impl LocaSession {
             .max_udp_inflight_frames
             .store(bdp_frames, Ordering::Relaxed);
 
-        // Flush any staggered FEC repair frames that have waited >= 4ms (protects tail bursts!)
+        // Flush any staggered FEC repair frames that have waited >= 4ms onto an Active/Warming
+        // TurboUDP carrier (never Draining/Throttled or during active failover).
         let staggered_repairs = self
             .inner
             .fec_encoder
             .lock()
             .flush_staggered_repairs(Duration::from_millis(4));
         if !staggered_repairs.is_empty() {
-            if let Some((udp_cid, _, _)) = self
-                .inner
-                .pool
-                .all_alive_carriers()
-                .into_iter()
-                .find(|(_, k, _)| *k == CarrierKind::TurboUdp)
-            {
+            if let Some(udp_cid) = self.inner.pool.active_udp_carrier_id() {
                 for rep in staggered_repairs {
                     let rlen = rep.encoded_len() as u64;
                     if self.try_send_via_carrier_queue(udp_cid, rep).is_ok() {
@@ -1868,37 +1898,42 @@ impl LocaSession {
             self.inner.arq_retransmits.fetch_add(1, Ordering::Relaxed);
             self.inner.pool.record_loss(old_cid, len);
             let prio = frame.priority;
-            // Keep first P2 retry on healthy TurboUDP instead of dumping bulk retries onto TCP
-            // stripes (prevents 1.7s TCP bufferbloat & cross-engine reorder stalls!).
-            // Escalate to alternate carrier (TCP) on retries >= 2, P0/P1, or degraded UDP.
-            let exclude_opt = if prio == Priority::P2
+            // First P2 ARQ retry goes directly onto healthy TurboUDP's `hi` lane (bypasses `lo`
+            // pacing and `max_udp_inflight` since it replaces an existing inflight slot, without
+            // dumping bulk retries onto StealthTCP!). Escalate to TCP if UDP `hi` is full/degraded
+            // or on `retries >= 2` or for P0/P1!
+            let udp_direct_target = (prio == Priority::P2
                 && retries <= 1
                 && self.inner.pool.is_udp_healthy_for_retx(old_cid)
-            {
-                None
-            } else {
-                Some(old_cid)
-            };
-            let picked = self
-                .inner
-                .pool
-                .pick_carrier_where(prio, len, exclude_opt, |cid, k| {
-                    self.is_carrier_ready_for(cid, k, prio)
-                })
-                .or_else(|| {
-                    (prio != Priority::P2)
-                        .then(|| {
-                            self.inner
-                                .pool
-                                .pick_carrier_where(prio, len, None, |cid, k| {
-                                    self.is_carrier_ready_for(cid, k, prio)
-                                })
-                        })
-                        .flatten()
-                });
-            if let Some((new_cid, new_kind, _, _)) = picked {
+                && self.is_carrier_ready_for(old_cid, CarrierKind::TurboUdp, Priority::P1))
+            .then_some((old_cid, CarrierKind::TurboUdp));
+            let picked = udp_direct_target.or_else(|| {
+                self.inner
+                    .pool
+                    .pick_carrier_where(prio, len, Some(old_cid), |cid, k| {
+                        self.is_carrier_ready_for(cid, k, prio)
+                    })
+                    .or_else(|| {
+                        (prio != Priority::P2)
+                            .then(|| {
+                                self.inner
+                                    .pool
+                                    .pick_carrier_where(prio, len, None, |cid, k| {
+                                        self.is_carrier_ready_for(cid, k, prio)
+                                    })
+                            })
+                            .flatten()
+                    })
+                    .map(|(cid, k, _, _)| (cid, k))
+            });
+            if let Some((new_cid, new_kind)) = picked {
                 let seq = frame.frame_seq;
-                match self.try_send_via_carrier_queue(new_cid, frame) {
+                let send_res = if new_kind == CarrierKind::TurboUdp {
+                    self.try_send_via_carrier_hi(new_cid, frame)
+                } else {
+                    self.try_send_via_carrier_queue(new_cid, frame)
+                };
+                match send_res {
                     Ok(()) => {
                         let new_ord = if new_kind == CarrierKind::TurboUdp {
                             self.inner.next_udp_ordinal.fetch_add(1, Ordering::Relaxed)
@@ -2342,36 +2377,41 @@ impl LocaSession {
             self.inner.fast_retransmits.fetch_add(1, Ordering::Relaxed);
             self.inner.pool.record_loss(old_cid, len);
             let prio = frame.priority;
-            // First P2 fast-retry stays on healthy TurboUDP (heals in 1 RTT without polluting
-            // StealthTCP stripes into 1.7s bufferbloat!); escalate to TCP on retries >= 2 or P0/P1.
-            let exclude_opt = if prio == Priority::P2
+            // First P2 fast-retry goes directly onto healthy TurboUDP's `hi` lane (bypasses `lo`
+            // pacing & `max_udp_inflight`, healing reorder gaps in 1 RTT without polluting TCP!);
+            // falls back to StealthTCP cleanly if UDP `hi` is full/degraded or on `retries >= 2`!
+            let udp_direct_target = (prio == Priority::P2
                 && retries <= 1
                 && self.inner.pool.is_udp_healthy_for_retx(old_cid)
-            {
-                None
-            } else {
-                Some(old_cid)
-            };
-            let picked = self
-                .inner
-                .pool
-                .pick_carrier_where(prio, len, exclude_opt, |cid, k| {
-                    self.is_carrier_ready_for(cid, k, prio)
-                })
-                .or_else(|| {
-                    (prio != Priority::P2)
-                        .then(|| {
-                            self.inner
-                                .pool
-                                .pick_carrier_where(prio, len, None, |cid, k| {
-                                    self.is_carrier_ready_for(cid, k, prio)
-                                })
-                        })
-                        .flatten()
-                });
-            if let Some((new_cid, new_kind, _, _)) = picked {
+                && self.is_carrier_ready_for(old_cid, CarrierKind::TurboUdp, Priority::P1))
+            .then_some((old_cid, CarrierKind::TurboUdp));
+            let picked = udp_direct_target.or_else(|| {
+                self.inner
+                    .pool
+                    .pick_carrier_where(prio, len, Some(old_cid), |cid, k| {
+                        self.is_carrier_ready_for(cid, k, prio)
+                    })
+                    .or_else(|| {
+                        (prio != Priority::P2)
+                            .then(|| {
+                                self.inner
+                                    .pool
+                                    .pick_carrier_where(prio, len, None, |cid, k| {
+                                        self.is_carrier_ready_for(cid, k, prio)
+                                    })
+                            })
+                            .flatten()
+                    })
+                    .map(|(cid, k, _, _)| (cid, k))
+            });
+            if let Some((new_cid, new_kind)) = picked {
                 let seq = frame.frame_seq;
-                match self.try_send_via_carrier_queue(new_cid, frame) {
+                let send_res = if new_kind == CarrierKind::TurboUdp {
+                    self.try_send_via_carrier_hi(new_cid, frame)
+                } else {
+                    self.try_send_via_carrier_queue(new_cid, frame)
+                };
+                match send_res {
                     Ok(()) => {
                         let new_ord = if new_kind == CarrierKind::TurboUdp {
                             self.inner.next_udp_ordinal.fetch_add(1, Ordering::Relaxed)
@@ -2450,7 +2490,17 @@ impl LocaSession {
                     target_port: open.target.port(),
                     host_hint,
                 });
-                self.inner.streams.insert(frame.stream_id, state.clone());
+                // Atomic DashMap entry claim eliminates TOCTOU race when dual-path raced
+                // OpenStream copies arrive simultaneously on TCP and UDP carrier RX tasks!
+                match self.inner.streams.entry(frame.stream_id) {
+                    dashmap::mapref::entry::Entry::Occupied(_) => return true,
+                    dashmap::mapref::entry::Entry::Vacant(v) => {
+                        if self.inner.closed_streams.contains_key(&frame.stream_id) {
+                            return true;
+                        }
+                        v.insert(state.clone());
+                    }
+                }
                 if !open.initial_data.is_empty() {
                     state
                         .rx_queued_bytes
@@ -4507,5 +4557,60 @@ mod tests {
         assert!(client.telemetry().hedged_frames >= 1);
 
         client.close();
+    }
+
+    #[tokio::test]
+    async fn concurrent_raced_open_stream_creates_exactly_one_incoming_stream() {
+        let (client, _, _) = LocaSession::new(
+            0x9903,
+            SessionRole::Client,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (server, mut inc_streams, _) = LocaSession::new(
+            0x9903,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (c_udp, s_udp) = MemCarrier::pair(311, CarrierKind::TurboUdp);
+        let (c_tcp, s_tcp) = MemCarrier::pair(312, CarrierKind::StealthTcp);
+        client.attach_carrier(c_udp);
+        client.attach_carrier(c_tcp);
+        server.attach_carrier(s_udp);
+        server.attach_carrier(s_tcp);
+        client.pool().record_rtt(311, Duration::from_millis(145));
+        client.pool().record_rtt(312, Duration::from_millis(150));
+
+        // Open 12 streams concurrently while P0 dual-path racing delivers duplicates over BOTH carriers
+        let mut cli_streams = Vec::new();
+        for i in 0..12u32 {
+            let s = client
+                .open_tcp_stream_with_initial_data(
+                    TargetAddr::Domain(format!("room-{i}.tiktok.com"), 443),
+                    Bytes::from_static(b"HELLO"),
+                )
+                .await
+                .unwrap();
+            cli_streams.push(s);
+        }
+
+        let mut accepted = Vec::new();
+        for _ in 0..12 {
+            let inc = tokio::time::timeout(Duration::from_secs(3), inc_streams.recv())
+                .await
+                .expect("expected incoming stream")
+                .unwrap();
+            accepted.push(inc);
+        }
+        // Wait briefly to confirm ZERO duplicate IncomingStreams are emitted for raced copies!
+        let extra = tokio::time::timeout(Duration::from_millis(200), inc_streams.recv()).await;
+        assert!(
+            extra.is_err(),
+            "raced dual-path OpenStream copies must NEVER spawn duplicate IncomingStreams"
+        );
+        assert_eq!(accepted.len(), 12);
+
+        drop(cli_streams);
+        client.close();
+        server.close();
     }
 }
