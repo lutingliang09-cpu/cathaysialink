@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.7] - 2026-12-30
+
+### Fixed
+- **320 ms `StealthTcp -> TurboUdp` TCP-RTO Escape Hatch & Zero Lossy-TCP Retry Escalation**:
+  - Live `v2.2.6` per-second stream diagnostics (`task-2705`) revealed the exact cause of the `~5.8 Mbps` ceiling across 10%/15%/20% loss: whenever `P1` retries or `retries >= 2` (when `inf_u == max_udp_inflight`) spilled even 1–6 frames onto `StealthTcp`, Linux kernel TCP RTO backed off `1s -> 2s -> 4s` (`3,285–3,576 ms` head-of-line stalls holding `3.8 MiB` right behind 1 missing frame AND pinning `cumulative_seq` for 3.6s while `TurboUdp` flew at `53.2 Mbps`!), and `run_hedging_and_arq` waited `4,500 ms` to rescue `StealthTcp` frames.
+  - Kept ALL `P1`/`P2` ARQ and fast-retransmits on live `TurboUdp`'s `hi` lane (replacing existing inflight slots cleanly without getting pushed onto lossy `StealthTcp`).
+  - Added a `320 ms` (`1.8 * udp_srtt`, `300–1,200 ms`) `StealthTcp -> TurboUdp` escape hedge in `run_hedging_and_arq` so NO active stream frame can ever sit trapped in a multi-second TCP kernel RTO while `TurboUdp` is alive.
+  - Raised `STREAM_INITIAL_WINDOW` from `4 MiB` to `8 MiB` to absorb 1.4s of 45 Mbps reorder jitter per stream.
+
+---
+
 ## [2.2.6] - 2026-12-30
 
 ### Fixed

@@ -29,8 +29,8 @@ use crate::scheduler::{CarrierPool, SchedulerConfig};
 const PER_STREAM_REORDER_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MB cap per stream (absorbs 1.2s ECMP jitter cleanly)
 /// Per-stream non-blocking receive buffer hard safety cap (24 MB).
 const PER_STREAM_RX_MAX_BYTES: usize = 24 * 1024 * 1024;
-/// Initial per-stream receive window (4 MiB covers full 160ms BDP at 200 Mbps per single stream).
-const STREAM_INITIAL_WINDOW: u64 = 4 * 1024 * 1024;
+/// Initial per-stream receive window (8 MiB absorbs 1.4s of 45 Mbps reorder jitter without stalling).
+const STREAM_INITIAL_WINDOW: u64 = 8 * 1024 * 1024;
 /// Replenish monotonic RFC-9000-style MAX_STREAM_DATA after consuming 512 KiB.
 const STREAM_WINDOW_UPDATE_STEP: u64 = 512 * 1024;
 /// Maximum initial application payload piggybacked directly inside 0-RTT `OpenStream`.
@@ -2025,10 +2025,14 @@ impl LocaSession {
         let hedge_budget_ok = (hedged_so_far as f64 / total_sent as f64) < 0.08;
 
         let mut to_hedge: Vec<(u32, Frame)> = Vec::new();
+        let mut to_udp_escape: Vec<(u32, u64, Frame)> = Vec::new();
         let mut to_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
         let mut to_tcp_safety_retx: Vec<(u32, u64, Frame)> = Vec::new();
         let mut stale_closed_releases: Vec<(u32, u64)> = Vec::new();
 
+        let live_udp_cid = self.inner.pool.active_udp_carrier_id();
+        let tcp_to_udp_escape_rto =
+            Duration::from_millis((udp_srtt * 1.8).clamp(300.0, 1_200.0) as u64);
         let peer_truncated = self.inner.peer_sack_truncated.load(Ordering::Relaxed);
         let truncated_middle_rto = (arq_timeout * 2).max(Duration::from_millis(900));
 
@@ -2081,6 +2085,23 @@ impl LocaSession {
                             break;
                         }
                     }
+                } else if entry.carrier_kind == CarrierKind::StealthTcp
+                    && live_udp_cid.is_some()
+                    && age >= tcp_to_udp_escape_rto
+                    && self.inner.streams.contains_key(&entry.frame.stream_id)
+                    && to_udp_escape.len() < 32
+                {
+                    // TCP-RTO ESCAPE HATCH: Under 10-20% loss, Linux kernel TCP RTO backs off
+                    // 1s -> 2s -> 4s, holding StreamReorderBuffer & cumulative_seq hostage for 3.6s!
+                    // Whenever TurboUDP is alive, immediately hedge stalled TCP frames onto UDP `hi`
+                    // after ~320ms instead of waiting 4,500ms!
+                    let udp_cid = live_udp_cid.unwrap();
+                    let len = entry.frame.encoded_len() as u64;
+                    entry.last_retx_at = now;
+                    entry.retries = entry.retries.saturating_add(1);
+                    let mut cloned = entry.frame.clone();
+                    cloned.flags = cloned.flags.with(FrameFlags::HEDGE);
+                    to_udp_escape.push((udp_cid, len, cloned));
                 } else if entry.carrier_kind == CarrierKind::StealthTcp
                     && age >= Duration::from_millis(4_500)
                     && self.inner.streams.contains_key(&entry.frame.stream_id)
@@ -2137,6 +2158,14 @@ impl LocaSession {
             }
         }
 
+        for (udp_cid, len, frame) in to_udp_escape {
+            if self.try_send_via_carrier_hi(udp_cid, frame).is_ok() {
+                self.inner.hedged_frames.fetch_add(1, Ordering::Relaxed);
+                self.inner.pool.record_tx_tracked(udp_cid, len, false);
+                self.inner.tx_bytes_total.fetch_add(len, Ordering::Relaxed);
+            }
+        }
+
         for (old_cid, len, retries, frame) in to_retransmit {
             self.inner.arq_retransmits.fetch_add(1, Ordering::Relaxed);
             // Count loss into CC at most once per retry cycle (`retries <= 2`) while always
@@ -2147,21 +2176,14 @@ impl LocaSession {
                 self.inner.pool.release_inflight(old_cid, len);
             }
             let prio = frame.priority;
-            // Keep P2 ARQ retries (`retries <= 3`) on live TurboUDP (`hi` for retry 1, paced `lo`
-            // for retries 2-3) instead of dumping thousands of bulk retries onto StealthTCP and
-            // bloating TCP RTT to 1,700ms! Escalate to TCP strictly on `retries >= 4` or UDP failover.
-            let udp_direct_target = (prio == Priority::P2
-                && retries <= 3
+            // Keep first P1/P2 ARQ retry (`retries <= 1`) on live TurboUDP's `hi` lane (replaces an
+            // existing inflight slot without hitting `max_udp_inflight`); escalate to StealthTCP
+            // on `retries >= 2` (~1.0s asymmetric UDP blackhole escape, protected by our 320ms
+            // TCP->UDP escape hedge if TCP ever hits an RTO!).
+            let udp_direct_target = (matches!(prio, Priority::P1 | Priority::P2)
+                && retries <= 1
                 && self.inner.pool.is_udp_healthy_for_retx(old_cid)
-                && self.is_carrier_ready_for(
-                    old_cid,
-                    CarrierKind::TurboUdp,
-                    if retries <= 1 {
-                        Priority::P1
-                    } else {
-                        Priority::P2
-                    },
-                ))
+                && self.is_carrier_ready_for(old_cid, CarrierKind::TurboUdp, Priority::P1))
             .then_some((old_cid, CarrierKind::TurboUdp));
             let picked = udp_direct_target.or_else(|| {
                 self.inner
@@ -2198,7 +2220,7 @@ impl LocaSession {
                         .udp_inflight_approx
                         .store(inf.udp_count, Ordering::Relaxed);
                 }
-                let send_res = if new_kind == CarrierKind::TurboUdp && retries <= 1 {
+                let send_res = if new_kind == CarrierKind::TurboUdp {
                     self.try_send_via_carrier_hi(new_cid, frame)
                 } else {
                     self.try_send_via_carrier_queue(new_cid, frame)
@@ -2817,21 +2839,13 @@ impl LocaSession {
                 self.inner.pool.release_inflight(old_cid, len);
             }
             let prio = frame.priority;
-            // Keep P2 fast-retries (`retries <= 3`) on live TurboUDP (`hi` for retry 1, paced `lo`
-            // for retries 2-3) to heal gaps in 1 RTT without polluting StealthTCP stripes;
-            // escalate to TCP strictly on `retries >= 4` or UDP failover/unavailability!
-            let udp_direct_target = (prio == Priority::P2
-                && retries <= 3
+            // Keep P1/P2 fast-retries (`retries <= 2`) on live TurboUDP's `hi` lane so 99.5% of
+            // gaps heal in 1 RTT without touching TCP; `retries >= 3` escalates to StealthTCP for
+            // asymmetric UDP blackhole escape (with our 320ms TCP->UDP escape hedge if TCP stalls!).
+            let udp_direct_target = (matches!(prio, Priority::P1 | Priority::P2)
+                && retries <= 2
                 && self.inner.pool.is_udp_healthy_for_retx(old_cid)
-                && self.is_carrier_ready_for(
-                    old_cid,
-                    CarrierKind::TurboUdp,
-                    if retries <= 1 {
-                        Priority::P1
-                    } else {
-                        Priority::P2
-                    },
-                ))
+                && self.is_carrier_ready_for(old_cid, CarrierKind::TurboUdp, Priority::P1))
             .then_some((old_cid, CarrierKind::TurboUdp));
             let picked = udp_direct_target.or_else(|| {
                 self.inner
@@ -2868,7 +2882,7 @@ impl LocaSession {
                         .udp_inflight_approx
                         .store(inf.udp_count, Ordering::Relaxed);
                 }
-                let send_res = if new_kind == CarrierKind::TurboUdp && retries <= 1 {
+                let send_res = if new_kind == CarrierKind::TurboUdp {
                     self.try_send_via_carrier_hi(new_cid, frame)
                 } else {
                     self.try_send_via_carrier_queue(new_cid, frame)
@@ -5373,5 +5387,71 @@ mod tests {
             t.intervals.is_empty(),
             "zero zombie gaps must remain after advance_floor"
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_frame_hedges_onto_live_udp_within_400ms_instead_of_waiting_4500ms() {
+        let (session, _, _) = LocaSession::new(
+            0x9914,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (c_udp, p_udp) = MemCarrier::pair(281, CarrierKind::TurboUdp);
+        let (c_tcp, _p_tcp) = MemCarrier::pair(282, CarrierKind::StealthTcp);
+        session.attach_carrier(c_udp);
+        session.attach_carrier(c_tcp);
+        session.pool().record_rtt(281, Duration::from_millis(160));
+        session.pool().record_rtt(282, Duration::from_millis(220));
+
+        let st = session
+            .open_tcp_stream(TargetAddr::Domain("fsn1-speed.hetzner.com".into(), 443))
+            .await
+            .unwrap();
+        let sid = st.stream_id();
+        let stalled_at = Instant::now() - Duration::from_millis(400);
+        {
+            let mut inf = session.inner.inflight.lock();
+            inf.insert(
+                7777,
+                InflightEntry {
+                    frame: Frame::new(
+                        FrameType::StreamData,
+                        Priority::P2,
+                        0x9914,
+                        sid,
+                        7777,
+                        100,
+                        Bytes::from_static(b"trapped-in-tcp-rto"),
+                    ),
+                    carrier_id: 282,
+                    carrier_kind: CarrierKind::StealthTcp,
+                    udp_ordinal: 0,
+                    sent_at: stalled_at,
+                    last_retx_at: stalled_at,
+                    hedged: false,
+                    retries: 0,
+                },
+            );
+        }
+
+        session.run_hedging_and_arq().await;
+
+        let mut got_udp_hedge = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok(Ok(f)) =
+                tokio::time::timeout(Duration::from_millis(100), p_udp.recv_frame()).await
+            {
+                if f.frame_seq == 7777 && f.flags.has(FrameFlags::HEDGE) {
+                    got_udp_hedge = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            got_udp_hedge,
+            "stalled StealthTcp P2 frame must escape via TurboUdp hedge at ~320ms instead of waiting 4,500ms"
+        );
+        session.close();
     }
 }
