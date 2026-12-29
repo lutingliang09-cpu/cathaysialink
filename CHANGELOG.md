@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.6] - 2026-12-30
+
+### Fixed
+- **Zero-Overhead `Ping` Ack-Floor Synchronization (Eliminated Permanent Zombie SACK Gaps & 1,899-Gap Overflow)**:
+  - Live `v2.2.5` microscope proved the tunnel already delivered **`42.3 Mbps` (`54.6 Mbps` peak client RX)** under 10% loss + 20ms±20ms jitter with `73.5%` FEC recovery and `0` failovers — yet a single purged closed-stream frame (`seq = 22,410`) pinned `cumulative_seq` forever, causing `gaps` to snowball to `1,899`, overflowing the 130-range `AckPayload`, saturating `inflight_udp = 2,400`, and polluting RACK-TLP into 480ms stalls!
+  - Piggybacked exact `sender_ack_floor()` (minimum live `frame_seq - 1` across `inflight`, `rescue_hi/lo`, `tx_queue`, and `ctrl_reliable_queue`, clamped `<= peer_ack_largest`) inside `FrameType::Ping`'s unused `frame_seq` header (0 extra bytes, 100% backward-compatible) with 100ms fast-sync whenever gaps exceed 64 or truncate.
+  - Added `AckTracker::advance_floor()` on the receiver to instantly collapse dead closed-stream gaps and absorb contiguous live spans.
+- **RACK-TLP Anti-Pollution & Higher BDP Headroom**:
+  - Guarded RACK-TLP `observed_reorder_pkts/ms` updates behind `!truncated_sack` and capped adaptive reordering at `128 pkts / 160 ms` (base `36 pkts / 55 ms`) so rotating-middle SACK sweeps can never stall `fast_retx` at 480 ms.
+  - Anchored truncated-SACK priority ARQ healing on `oldest_live_seq + 160` (instead of stale `peer_cum`) and raised `max_udp_inflight_frames` ceiling to `1.85 * BDP` (`512..=3,200`).
+
+---
+
 ## [2.2.5] - 2026-12-30
 
 ### Fixed

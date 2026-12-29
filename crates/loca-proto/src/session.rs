@@ -337,6 +337,43 @@ impl AckTracker {
         }
     }
 
+    /// Advance `cumulative_seq` to `floor` when the remote sender explicitly certifies that NO
+    /// live reliable frames with `frame_seq <= floor` remain in its queues or inflight map
+    /// (e.g. purged closed-stream frames). Instantly collapses zombie SACK gaps back to 0!
+    fn advance_floor(&mut self, floor: u64) {
+        if floor <= self.cumulative_seq {
+            return;
+        }
+        self.cumulative_seq = floor;
+        if floor > self.largest_seq {
+            self.largest_seq = floor;
+        }
+        // Drop or trim any intervals overlapping `..=floor`
+        let overlapping: Vec<(u64, u64)> = self
+            .intervals
+            .range(..=floor)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlapping {
+            self.intervals.remove(&s);
+            if e > floor {
+                self.intervals.insert(floor + 1, e);
+            }
+        }
+        // Absorb any contiguous interval immediately starting at `cumulative_seq + 1`
+        while let Some((&next_s, &next_e)) = self.intervals.iter().next() {
+            if next_s <= self.cumulative_seq + 1 {
+                self.intervals.remove(&next_s);
+                if next_e > self.cumulative_seq {
+                    self.cumulative_seq = next_e;
+                }
+            } else {
+                break;
+            }
+        }
+        self.pending_count += 1;
+    }
+
     fn record(&mut self, seq: u64) {
         if seq == 0 {
             return;
@@ -557,6 +594,7 @@ struct SessionInner {
     peer_rx_loss_ppm: AtomicU32,
     peer_sack_truncated: AtomicBool,
     peer_ack_cumulative: AtomicU64,
+    peer_ack_largest: AtomicU64,
     next_ping_id: AtomicU64,
     // Read-only diagnostic counters (zero behavioral change)
     tx_queue_drops: AtomicU64,
@@ -650,6 +688,7 @@ impl LocaSession {
             peer_rx_loss_ppm: AtomicU32::new(0),
             peer_sack_truncated: AtomicBool::new(false),
             peer_ack_cumulative: AtomicU64::new(0),
+            peer_ack_largest: AtomicU64::new(0),
             next_ping_id: AtomicU64::new(1),
             tx_queue_drops: AtomicU64::new(0),
             rescue_frames_total: AtomicU64::new(0),
@@ -1585,10 +1624,19 @@ impl LocaSession {
                 if has_pending_or_gap {
                     s_maint.flush_ack(true).await;
                 }
-                // Send carrier latency/goodput probe Ping every 500ms + refresh active stream windows
+                // Send carrier latency/goodput probe Ping every 500ms + refresh active stream windows.
+                // Also fast-sync `sender_ack_floor` every 100ms whenever peer SACK is truncated or
+                // lagging >64 frames behind our oldest live frame so zombie closed-stream gaps vanish in 1 RTT!
                 if ping_ticks % 25 == 0 {
                     s_maint.send_carrier_pings().await;
                     s_maint.refresh_active_stream_windows();
+                } else if ping_ticks % 5 == 0 {
+                    let floor = s_maint.sender_ack_floor();
+                    let peer_cum = s_maint.inner.peer_ack_cumulative.load(Ordering::Relaxed);
+                    let truncated = s_maint.inner.peer_sack_truncated.load(Ordering::Relaxed);
+                    if floor > peer_cum && (truncated || floor > peer_cum.saturating_add(64)) {
+                        s_maint.send_ack_floor_ping(floor);
+                    }
                 }
                 // Periodically prune expired closed_streams & stale early_frames (every 5s)
                 if ping_ticks % 250 == 0 {
@@ -1935,12 +1983,12 @@ impl LocaSession {
         let fastest_srtt = self.inner.pool.fastest_srtt_ms().clamp(20.0, 500.0);
         let hedge_threshold = Duration::from_millis((fastest_srtt * 1.8).max(160.0) as u64);
 
-        // Dynamically scale max UDP inflight window to live BDP * 1.45 (clamped 512..=2400)
-        // so high-RTT waves stay full without overflowing 1,000-packet ISP/netem queues!
+        // Dynamically scale max UDP inflight window to live BDP * 1.85 (clamped 512..=3200)
+        // so 40-100 Mbps evening-peak pipes stay full under 10-20% loss without stalling!
         let udp_rate = self.inner.pool.udp_pacing_rate_bps();
-        let bdp_frames = ((udp_rate as f64 * (udp_srtt / 1000.0).clamp(0.08, 0.70) * 1.45)
+        let bdp_frames = ((udp_rate as f64 * (udp_srtt / 1000.0).clamp(0.08, 0.70) * 1.85)
             / MAX_PAYLOAD_LEN as f64)
-            .clamp(512.0, 2400.0) as usize;
+            .clamp(512.0, 3200.0) as usize;
         self.inner
             .max_udp_inflight_frames
             .store(bdp_frames, Ordering::Relaxed);
@@ -1982,13 +2030,13 @@ impl LocaSession {
         let mut stale_closed_releases: Vec<(u32, u64)> = Vec::new();
 
         let peer_truncated = self.inner.peer_sack_truncated.load(Ordering::Relaxed);
-        let peer_cum = self.inner.peer_ack_cumulative.load(Ordering::Relaxed);
         let truncated_middle_rto = (arq_timeout * 2).max(Duration::from_millis(900));
 
         {
             let mut inf = self.inner.inflight.lock();
             let mut seqs: Vec<u64> = inf.map.keys().copied().collect();
             seqs.sort_unstable();
+            let oldest_live_seq = seqs.first().copied().unwrap_or(0);
 
             for seq in seqs {
                 let Some(entry) = inf.map.get_mut(&seq) else {
@@ -2015,10 +2063,10 @@ impl LocaSession {
                     if entry.udp_ordinal == 0 && age < Duration::from_secs(3) {
                         continue;
                     }
-                    // When peer SACK is truncated (>130 gaps), heal the OLDEST holes immediately
-                    // at `arq_timeout` so `cumulative_seq` rockets forward, while giving middle-band
+                    // When peer SACK is truncated (>130 gaps), heal the ACTUAL oldest live frames
+                    // (`oldest_live_seq + 160`) immediately at `arq_timeout`, while giving middle-band
                     // frames extra margin (`truncated_middle_rto`) for their rotating SACK turn!
-                    let eff_rto = if peer_truncated && seq > peer_cum.saturating_add(160) {
+                    let eff_rto = if peer_truncated && seq > oldest_live_seq.saturating_add(160) {
                         truncated_middle_rto
                     } else {
                         arq_timeout
@@ -2229,8 +2277,77 @@ impl LocaSession {
         }
     }
 
+    /// Compute the highest safe `frame_seq` floor strictly below EVERY live tracked frame across
+    /// all outbound queues (`inflight`, `rescue_hi`, `rescue_lo`, `tx_queue`, `ctrl_reliable_queue`),
+    /// clamped `<= peer_ack_largest` so the receiver can safely collapse zombie closed-stream gaps!
+    fn sender_ack_floor(&self) -> u64 {
+        let peer_largest = self.inner.peer_ack_largest.load(Ordering::Relaxed);
+        if peer_largest == 0 {
+            return 0;
+        }
+        let mut min_live: Option<u64> = None;
+        let mut fold = |seq: u64| {
+            if seq > 0 {
+                min_live = Some(min_live.map_or(seq, |m| m.min(seq)));
+            }
+        };
+        if let Some(&m) = self.inner.inflight.lock().map.keys().min() {
+            fold(m);
+        }
+        if let Some((&m, _)) = self.inner.rescue_hi.lock().iter().next() {
+            fold(m);
+        }
+        if let Some((&m, _)) = self.inner.rescue_lo.lock().iter().next() {
+            fold(m);
+        }
+        if let Some(m) = self
+            .inner
+            .tx_queue
+            .lock()
+            .min_key(|f| (f.frame_seq > 0).then_some(f.frame_seq))
+        {
+            fold(m);
+        }
+        if let Some(m) = self
+            .inner
+            .ctrl_reliable_queue
+            .lock()
+            .iter()
+            .filter_map(|f| (f.frame_seq > 0).then_some(f.frame_seq))
+            .min()
+        {
+            fold(m);
+        }
+        match min_live {
+            Some(m) => m.saturating_sub(1).min(peer_largest),
+            None => peer_largest,
+        }
+    }
+
+    fn send_ack_floor_ping(&self, floor: u64) {
+        let Some((cid, _, _)) = self.inner.pool.best_ack_carrier() else {
+            return;
+        };
+        let ping = PingPayload {
+            ping_id: self.inner.next_ping_id.fetch_add(1, Ordering::Relaxed),
+            sent_ms: unix_millis(),
+            carrier_id: cid,
+        };
+        let f = Frame::new(
+            FrameType::Ping,
+            Priority::P0,
+            self.inner.session_id,
+            0,
+            floor,
+            0,
+            ping.encode(),
+        );
+        self.send_control_frame_fast(cid, f);
+    }
+
     async fn send_carrier_pings(&self) {
         let now_ms = unix_millis();
+        let ack_floor = self.sender_ack_floor();
         for (cid, _, _) in self.inner.pool.all_alive_carriers() {
             let ping_id = self.inner.next_ping_id.fetch_add(1, Ordering::Relaxed);
             let ping = PingPayload {
@@ -2243,7 +2360,7 @@ impl LocaSession {
                 Priority::P0,
                 self.inner.session_id,
                 0,
-                0,
+                ack_floor,
                 0,
                 ping.encode(),
             );
@@ -2360,6 +2477,10 @@ impl LocaSession {
 
         match frame.frame_type {
             FrameType::Ping => {
+                // Piggybacked zero-overhead `sender_ack_floor`: collapses zombie closed-stream SACK gaps!
+                if frame.frame_seq > 0 {
+                    self.inner.ack_tracker.lock().advance_floor(frame.frame_seq);
+                }
                 if let Ok(ping) = PingPayload::decode(frame.payload) {
                     let pong = PongPayload {
                         ping_id: ping.ping_id,
@@ -2509,10 +2630,21 @@ impl LocaSession {
         // before its own ACK can physically return across the network!
         let retx_cooldown =
             Duration::from_millis((udp_srtt * 1.15 + udp_jit * 2.0).clamp(120.0, 1_200.0) as u64);
-        // Base FEC-span-aware thresholds (strictly past the 2-drop interleaved staggered FEC
-        // solve horizon of ~42 frames), dynamically expanded by RACK-TLP observed wire reordering!
-        let base_reorder_ms = (udp_jit * 2.0).clamp(75.0, 300.0) as u64;
-        let base_reorder_pkts: u64 = if udp_jit >= 60.0 { 64 } else { 48 };
+        // Base FEC-span-aware thresholds (past interleaved staggered FEC horizon), dynamically
+        // expanded by RACK-TLP observed wire reordering (capped at 128 pkts / 160ms so normal
+        // jitter never triggers false retx while genuine un-FEC'd drops still heal fast!).
+        let base_reorder_ms = (udp_jit * 1.8).clamp(55.0, 140.0) as u64;
+        let base_reorder_pkts: u64 = if udp_jit >= 60.0 { 48 } else { 36 };
+        let truncated_sack = ack.ranges.len() >= AckPayload::MAX_ENCODED_RANGES - 10;
+        self.inner
+            .peer_sack_truncated
+            .store(truncated_sack, Ordering::Relaxed);
+        self.inner
+            .peer_ack_cumulative
+            .fetch_max(ack.cumulative_acked_seq, Ordering::Relaxed);
+        self.inner
+            .peer_ack_largest
+            .fetch_max(ack.largest_acked_seq, Ordering::Relaxed);
         let mut acked_entries = Vec::new();
         let mut fast_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
 
@@ -2536,10 +2668,10 @@ impl LocaSession {
                 if let Some(e) = inf.remove(seq) {
                     if e.carrier_kind == CarrierKind::TurboUdp && e.udp_ordinal > 0 {
                         // RACK-TLP reordering detection: compare strictly against the PREVIOUS
-                        // ACK's high-water mark (`prev_max_acked_ord`) so arbitrary HashMap key
-                        // iteration within the SAME ACK batch never mimics reordering!
-                        if e.retries == 0 && e.udp_ordinal < prev_max_acked_ord {
-                            let gap_pkts = (prev_max_acked_ord - e.udp_ordinal).min(240);
+                        // ACK's high-water mark AND ONLY when `!truncated_sack` so rotating-middle
+                        // SACK sweeps NEVER pollute RACK-TLP into 480ms stalls!
+                        if !truncated_sack && e.retries == 0 && e.udp_ordinal < prev_max_acked_ord {
+                            let gap_pkts = (prev_max_acked_ord - e.udp_ordinal).min(110);
                             if gap_pkts > inf.observed_reorder_pkts {
                                 inf.observed_reorder_pkts = gap_pkts;
                             }
@@ -2547,7 +2679,7 @@ impl LocaSession {
                                 let gap_ms = max_sent
                                     .saturating_duration_since(e.sent_at)
                                     .as_millis()
-                                    .min(440) as u64;
+                                    .min(130) as u64;
                                 if gap_ms > inf.observed_reorder_ms {
                                     inf.observed_reorder_ms = gap_ms;
                                 }
@@ -2568,12 +2700,12 @@ impl LocaSession {
                 }
             }
             let reorder_pkts = base_reorder_pkts
-                .max(inf.observed_reorder_pkts.saturating_add(20))
-                .min(256);
+                .max(inf.observed_reorder_pkts.saturating_add(16))
+                .min(128);
             let reorder_time_thresh = Duration::from_millis(
                 base_reorder_ms
-                    .max(inf.observed_reorder_ms.saturating_add(35))
-                    .min(480),
+                    .max(inf.observed_reorder_ms.saturating_add(30))
+                    .min(160),
             );
 
             // True RTT-immune QUIC RFC 9002 packet-ordinal fast retransmit:
@@ -2581,13 +2713,6 @@ impl LocaSession {
             // immune to 150ms -> 1,500ms pulse-wave RTT swelling!).
             // When SACK ranges are truncated (>= 118), protect any omitted ranges while keeping
             // fast-retransmit active on BOTH the 8 oldest ranges AND the 101 newest ranges!
-            let truncated_sack = ack.ranges.len() >= AckPayload::MAX_ENCODED_RANGES - 10;
-            self.inner
-                .peer_sack_truncated
-                .store(truncated_sack, Ordering::Relaxed);
-            self.inner
-                .peer_ack_cumulative
-                .fetch_max(ack.cumulative_acked_seq, Ordering::Relaxed);
             let oldest_safe_ceiling = if truncated_sack {
                 ack.ranges.get(7).map(|&(_, e)| e).unwrap_or(u64::MAX)
             } else {
@@ -5222,5 +5347,31 @@ mod tests {
             "RACK-TLP adaptive reordering window must suppress spurious fast-retransmit on jitter-delayed seq 105"
         );
         session.close();
+    }
+
+    #[test]
+    fn ack_tracker_advance_floor_collapses_zombie_closed_stream_gaps_instantly() {
+        let mut t = AckTracker::new();
+        t.record(1);
+        // Simulate 300 zombie closed-stream gaps (even seqs 4..=602) plus live stream frames 1000..=1050
+        for i in 2..=301u64 {
+            t.record(i * 2);
+        }
+        for seq in 1000..=1050u64 {
+            t.record(seq);
+        }
+        assert_eq!(t.cumulative_seq, 1);
+        assert!(t.intervals.len() > 200);
+
+        // Sender certifies oldest live frame_seq is 1000 -> floor = 999
+        t.advance_floor(999);
+        assert_eq!(
+            t.cumulative_seq, 1050,
+            "advancing floor past zombie gaps must collapse all zombie intervals and absorb contiguous live frames 1000..=1050"
+        );
+        assert!(
+            t.intervals.is_empty(),
+            "zero zombie gaps must remain after advance_floor"
+        );
     }
 }
