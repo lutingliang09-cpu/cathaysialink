@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-use crate::carrier::{Carrier, CarrierHealth, CarrierKind, CarrierMetrics};
+use crate::carrier::{Carrier, CarrierHealth, CarrierKind, CarrierMetrics, CarrierRole};
 use crate::config::EngineMode;
 use crate::congestion::{CongestionConfig, DelayBoundedBrutal, QosStatus};
 use crate::priority::Priority;
@@ -54,6 +54,7 @@ pub struct CarrierSlot {
     pub last_rx_at: Instant,
     /// Consecutive send/recv silence start while frames were sent.
     pub unacked_since: Option<Instant>,
+    pub rtt_verified: bool,
     pub rr_penalty: u64,
     /// Exponential cooldown deadline after `TurboUdp` hits `QosStatus::Throttled`.
     pub throttled_until: Option<Instant>,
@@ -75,6 +76,7 @@ impl CarrierSlot {
             last_tx_at: now,
             last_rx_at: now,
             unacked_since: None,
+            rtt_verified: false,
             rr_penalty: 0,
             throttled_until: None,
             throttle_strikes: 0,
@@ -90,6 +92,7 @@ impl CarrierSlot {
         CarrierMetrics {
             id: self.carrier.id(),
             kind: self.carrier.kind(),
+            role: self.carrier.role(),
             label: self.carrier.label(),
             health: self.health,
             srtt_ms: srtt,
@@ -194,6 +197,37 @@ impl CarrierPool {
         let id = carrier.id();
         let cc_cfg = g.cfg.congestion.clone();
         g.slots.insert(id, CarrierSlot::new(carrier, cc_cfg));
+    }
+
+    /// Return `(min_rtt_ms, delivery_rate_bps)` from the best active sibling of `kind`
+    /// for Make-Before-Break warm seeding.
+    pub fn best_sibling_prior(&self, kind: CarrierKind, exclude_id: u32) -> Option<(f64, u64)> {
+        let g = self.inner.read();
+        g.slots
+            .values()
+            .filter(|s| {
+                s.carrier.kind() == kind
+                    && s.carrier.id() != exclude_id
+                    && matches!(s.health, CarrierHealth::Active)
+                    && s.cc.delivery_rate_bps() >= 500_000
+            })
+            .max_by_key(|s| s.cc.delivery_rate_bps())
+            .map(|s| (s.cc.min_rtt_ms(), s.cc.delivery_rate_bps()))
+    }
+
+    pub fn seed_congestion_prior(&self, carrier_id: u32, min_rtt_ms: f64, delivery_rate_bps: u64) {
+        if let Some(slot) = self.inner.write().slots.get_mut(&carrier_id) {
+            slot.cc.seed_prior(min_rtt_ms, delivery_rate_bps);
+        }
+    }
+
+    pub fn is_carrier_rtt_verified(&self, carrier_id: u32) -> bool {
+        self.inner
+            .read()
+            .slots
+            .get(&carrier_id)
+            .map(|s| s.rtt_verified && !matches!(s.health, CarrierHealth::Dead))
+            .unwrap_or(false)
     }
 
     pub fn mark_draining(&self, carrier_id: u32) {
@@ -413,6 +447,7 @@ impl CarrierPool {
         if let Some(slot) = self.inner.write().slots.get_mut(&carrier_id) {
             slot.last_rx_at = now;
             slot.unacked_since = None;
+            slot.rtt_verified = true;
             slot.cc.on_rtt_sample(rtt);
             Self::refresh_slot_health(slot, now);
         }
@@ -654,7 +689,13 @@ impl CarrierPool {
             g.slots
                 .values()
                 .filter(|s| {
-                    !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
+                    let role_allows = match (s.carrier.role(), priority) {
+                        (CarrierRole::ControlUplinkOnly, Priority::P2) => false,
+                        (CarrierRole::BulkDownlinkOnly, Priority::P0) => false,
+                        _ => true,
+                    };
+                    role_allows
+                        && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
                         && Some(s.carrier.id()) != exclude_id
                         && !s.is_tcp_bdp_full(priority)
                         && is_ready(s.carrier.id(), s.carrier.kind())
@@ -674,6 +715,17 @@ impl CarrierPool {
                     )
                 })
         };
+
+        // Phase 2 asymmetric split hook: when a dedicated ControlUplinkOnly carrier is attached
+        // (e.g., premium CN2/9929/CMIN2 link), route P0 control/signaling frames through it first.
+        if priority == Priority::P0 {
+            if let Some(ctrl_only) = pick_best(&|s| {
+                s.carrier.role() == CarrierRole::ControlUplinkOnly
+                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+            }) {
+                return Some(ctrl_only);
+            }
+        }
 
         // For P0 critical control/handshake/API frames (OpenStream, TLS ClientHello/ServerHello,
         // TikTok webcast APIs, CloseStream):

@@ -1,6 +1,6 @@
 export type EngineMode =
   | "auto_adaptive"
-  | "tiktok_live_priority"
+  | "tik_tok_live_priority"
   | "multi_tcp_stealth"
   | "udp_turbo";
 
@@ -42,6 +42,9 @@ export interface ProtocolTuning {
   tail_hedging: boolean;
   udp_hop_range: [number, number] | null;
   udp_hop_interval_secs: number;
+  udp_obfs?: boolean;
+  udp_obfs_key?: string | null;
+  asymmetric_control_endpoint?: string | null;
   congestion: CongestionConfig;
   fec: AdaptiveFecConfig;
 }
@@ -162,6 +165,7 @@ export interface AppSettings {
 export interface CarrierMetrics {
   id: number;
   kind: "turbo_udp" | "stealth_tcp";
+  role?: "bidirectional" | "control_uplink_only" | "bulk_downlink_only";
   label: string;
   health: "warming" | "active" | "degraded" | "throttled" | "draining" | "dead";
   srtt_ms: number;

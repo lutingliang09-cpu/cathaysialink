@@ -49,6 +49,18 @@ pub fn encode_loca_uri(node: &NodeConfig) -> Result<String> {
         if let Some((start, end)) = node.tuning.udp_hop_range {
             q.append_pair("hop", &format!("{start}-{end}"));
         }
+        q.append_pair("obfs", if node.tuning.udp_obfs { "1" } else { "0" });
+        if let Some(k) = node.tuning.udp_obfs_key.as_deref().filter(|s| !s.is_empty()) {
+            q.append_pair("obfs_key", k);
+        }
+        if let Some(ctrl) = node
+            .tuning
+            .asymmetric_control_endpoint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            q.append_pair("ctrl", ctrl);
+        }
         if let Some(tag) = &node.region_tag {
             q.append_pair("tag", tag);
         }
@@ -133,6 +145,19 @@ pub fn decode_loca_uri(uri: &str) -> Result<NodeConfig> {
                             tuning.udp_hop_range = Some((s, e));
                         }
                     }
+                }
+            }
+            "obfs" => {
+                tuning.udp_obfs = v != "0" && !v.eq_ignore_ascii_case("false");
+            }
+            "obfs_key" => {
+                if !v.is_empty() {
+                    tuning.udp_obfs_key = Some(v.to_string());
+                }
+            }
+            "ctrl" => {
+                if !v.is_empty() {
+                    tuning.asymmetric_control_endpoint = Some(v.to_string());
                 }
             }
             "tag" => region_tag = Some(v.to_string()),

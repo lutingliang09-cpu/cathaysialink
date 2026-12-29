@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,7 @@ use crate::store::{hash_password, random_urlsafe, unix_now_secs, PanelDb};
 #[command(
     name = "loca-server",
     version,
-    about = "LocaProxy v2.0 Enterprise VPS Server (LocaProto v1.3 + LocaPanel + Xray/Hysteria2 Orchestrator)"
+    about = "CathaysiaLink Server (CYL-Proto v2 + Panel + Xray/Hysteria2 Orchestrator)"
 )]
 struct Args {
     /// Directory containing `panel_db.json` and managed `runtime/` configs
@@ -59,7 +59,7 @@ struct Args {
     #[arg(short, long)]
     config: Option<PathBuf>,
 
-    /// Initialize `panel_db.json`, print LocaPanel URL & initial admin password, and exit
+    /// Initialize `panel_db.json`, print panel URL & initial admin credentials, and exit
     #[arg(long)]
     init: bool,
 
@@ -67,19 +67,43 @@ struct Args {
     #[arg(long)]
     gen_config: bool,
 
-    /// Override public IP/host when initializing or printing URIs
+    /// Override public IP/host when initializing or updating
     #[arg(long)]
     public_host: Option<String>,
 
-    /// Override LocaPanel listen port when initializing (default 20530)
+    /// Configure OwnCert mode with a real domain & ACME/CA PEM cert/key (first-class default)
+    #[arg(long)]
+    domain: Option<String>,
+
+    /// Path to PEM fullchain TLS certificate (paired with `--domain` and `--key`)
+    #[arg(long)]
+    cert: Option<PathBuf>,
+
+    /// Path to PEM TLS private key (paired with `--domain` and `--cert`)
+    #[arg(long)]
+    key: Option<PathBuf>,
+
+    /// Override panel listen port (default 20530)
     #[arg(long)]
     panel_port: Option<u16>,
 
-    /// Print LocaPanel login URL, base path, and configured Country Lines, then exit
+    /// Set or update panel administrator username
+    #[arg(long)]
+    admin_user: Option<String>,
+
+    /// Set or update panel administrator password
+    #[arg(long)]
+    admin_pass: Option<String>,
+
+    /// Enable or disable stateless BLAKE3 UDP obfuscation (`true` / `false`)
+    #[arg(long)]
+    udp_obfs: Option<bool>,
+
+    /// Print panel login URL, base path, and configured lines, then exit
     #[arg(long)]
     panel_info: bool,
 
-    /// Reset the LocaPanel admin password from CLI and exit
+    /// Reset the panel admin password from CLI and exit
     #[arg(long)]
     reset_admin: Option<String>,
 
@@ -87,7 +111,7 @@ struct Args {
     #[arg(long)]
     print_uri: bool,
 
-    /// Run headless without starting the LocaPanel HTTP Web UI
+    /// Run headless without starting the Panel HTTP Web UI
     #[arg(long)]
     no_panel: bool,
 }
@@ -222,6 +246,15 @@ impl ServerRuntime {
         });
         self.sessions.insert(session_id, managed.clone());
 
+        // Proactively warm upstream residential SOCKS5 pool on session connect so initial page/media
+        // bursts never pay 3-4 extra SOCKS5 handshake RTTs.
+        {
+            let db = self.panel.db.read();
+            if let Some(line) = db.find_line(&line_id) {
+                outbound::prewarm_upstream(&line.outbound);
+            }
+        }
+
         // Spawn outbound TCP stream handler: resolves `line.outbound` LIVE on every dial so
         // editing a Country Line's residential IP in LocaPanel hot-applies with ZERO reconnects!
         let panel_ref = self.panel.clone();
@@ -312,20 +345,15 @@ impl ServerRuntime {
                         let target_dns = dg.target.clone();
                         let query = dg.payload.clone();
                         let sid = dg.stream_id;
+                        let cache_line = lid_udp.clone();
                         tokio::spawn(async move {
-                            let resp = match query_dns_over_tcp_via_outbound(
+                            let resp = query_dns_residential_cached(
+                                &cache_line,
                                 &target_dns,
                                 &outbound_cfg,
                                 &query,
                             )
-                            .await
-                            {
-                                Ok(ans) => Ok(ans),
-                                Err(e) => {
-                                    debug!("Residential DNS-over-TCP to {target_dns} failed ({e}); falling back to VPS UDP :53");
-                                    query_dns_over_udp_direct(&target_dns, &query).await
-                                }
-                            };
+                            .await;
                             if let Ok(ans) = resp {
                                 c_reply.down.fetch_add(ans.len() as u64, Ordering::Relaxed);
                                 let _ = reply_sess
@@ -412,6 +440,150 @@ impl ServerRuntime {
     }
 }
 
+/// Per-line & per-upstream isolated RFC 1035 DNS cache for chained residential outbounds.
+/// Keyed by `(line_id, upstream_endpoint, qname_lower, qtype)` so countries and edited
+/// residential proxies NEVER cross-contaminate, while repeat lookups return in <0.1ms!
+fn residential_dns_cache() -> &'static DashMap<(String, String, String, u16), (Vec<u8>, Instant, Duration)> {
+    static CACHE: OnceLock<DashMap<(String, String, String, u16), (Vec<u8>, Instant, Duration)>> =
+        OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16)> {
+    if pkt.len() < 17 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    while pos < pkt.len() {
+        let len = pkt[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > pkt.len() || labels.len() > 64 {
+            return None;
+        }
+        let label = std::str::from_utf8(&pkt[pos..pos + len]).ok()?;
+        labels.push(label.to_ascii_lowercase());
+        pos += len;
+    }
+    if pos + 4 > pkt.len() || labels.is_empty() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+    Some((labels.join("."), qtype))
+}
+
+fn rewrite_dns_txid(cached: &[u8], query: &[u8]) -> Vec<u8> {
+    let mut out = cached.to_vec();
+    if out.len() >= 2 && query.len() >= 2 {
+        out[0] = query[0];
+        out[1] = query[1];
+    }
+    out
+}
+
+fn extract_dns_cache_ttl(resp: &[u8]) -> Option<Duration> {
+    if resp.len() < 12 {
+        return None;
+    }
+    // Must be a valid NOERROR (rcode == 0) response with at least 1 answer
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    let rcode = flags & 0x000F;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+    if rcode != 0 || ancount == 0 {
+        return None;
+    }
+    // Skip question section cleanly to inspect first answer RR TTL
+    let mut pos = 12usize;
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
+    for _ in 0..qdcount {
+        while pos < resp.len() {
+            let l = resp[pos];
+            if l == 0 {
+                pos += 1;
+                break;
+            }
+            if (l & 0xC0) == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + l as usize;
+        }
+        pos += 4; // qtype + qclass
+    }
+    // Parse first answer RR NAME + TYPE(2) + CLASS(2) + TTL(4)
+    if pos < resp.len() {
+        while pos < resp.len() {
+            let l = resp[pos];
+            if l == 0 {
+                pos += 1;
+                break;
+            }
+            if (l & 0xC0) == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + l as usize;
+        }
+        if pos + 8 <= resp.len() {
+            let ttl = u32::from_be_bytes([resp[pos + 4], resp[pos + 5], resp[pos + 6], resp[pos + 7]]);
+            if ttl == 0 {
+                return None;
+            }
+            return Some(Duration::from_secs(ttl.clamp(30, 300) as u64));
+        }
+    }
+    Some(Duration::from_secs(60))
+}
+
+async fn query_dns_residential_cached(
+    line_id: &str,
+    target: &TargetAddr,
+    upstream: &UpstreamProxyConfig,
+    query: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let upstream_key = format!("{}:{}:{}", upstream.protocol, upstream.host, upstream.port);
+    let cache_key = parse_dns_question(query)
+        .map(|(qname, qtype)| (line_id.to_string(), upstream_key, qname, qtype));
+    if let Some(ref key) = cache_key {
+        let cache = residential_dns_cache();
+        if let Some(entry) = cache.get(key) {
+            let (resp_bytes, cached_at, ttl) = entry.value();
+            if cached_at.elapsed() < *ttl {
+                return Ok(rewrite_dns_txid(resp_bytes, query));
+            }
+            drop(entry);
+            cache.remove(key);
+        }
+    }
+
+    let (ans, from_residential) = match query_dns_over_tcp_via_outbound(target, upstream, query).await {
+        Ok(ans) => (ans, true),
+        Err(e) => {
+            debug!("Residential DNS-over-TCP to {target} failed ({e}); falling back to VPS UDP :53");
+            (query_dns_over_udp_direct(target, query).await?, false)
+        }
+    };
+
+    // Never poison the residential cache with direct VPS fallback answers!
+    if from_residential {
+        if let (Some(key), Some(ttl)) = (cache_key, extract_dns_cache_ttl(&ans)) {
+            let cache = residential_dns_cache();
+            if cache.len() >= 4096 {
+                cache.retain(|_, (_, ts, t)| ts.elapsed() < *t);
+            }
+            cache.insert(key, (ans.clone(), Instant::now(), ttl));
+        }
+    }
+    Ok(ans)
+}
+
 /// RFC 1035 DNS-over-TCP over the Country Line's residential SOCKS5/HTTP proxy.
 /// Guarantees localized DNS answers from the target country's residential IP with zero VPS DNS leak!
 async fn query_dns_over_tcp_via_outbound(
@@ -489,10 +661,25 @@ async fn main() -> anyhow::Result<()> {
     let orchestrator = Arc::new(Orchestrator::new(&data_dir));
     let (mut db, initial_pw) = PanelDb::load_or_create(&db_path, args.public_host.clone())?;
     let mut dirty = false;
+    let mut custom_pass_applied = false;
 
     if let Some(host) = &args.public_host {
         if db.admin.public_host != *host {
             db.admin.public_host = host.clone();
+            dirty = true;
+        }
+    }
+    if let Some(domain) = &args.domain {
+        let dom = domain.trim().to_string();
+        if !dom.is_empty() {
+            db.server.domain = Some(dom.clone());
+            db.server.hy2_sni = dom.clone();
+            db.admin.public_host = dom;
+            if let (Some(cert), Some(key)) = (&args.cert, &args.key) {
+                db.server.camo_mode = "own_cert".into();
+                db.server.cert_path = Some(cert.to_string_lossy().to_string());
+                db.server.key_path = Some(key.to_string_lossy().to_string());
+            }
             dirty = true;
         }
     }
@@ -502,6 +689,32 @@ async fn main() -> anyhow::Result<()> {
             db.admin.listen_addr = listen;
             dirty = true;
         }
+    }
+    if let Some(user) = &args.admin_user {
+        let u = user.trim();
+        if !u.is_empty() && db.admin.username != u {
+            db.admin.username = u.to_string();
+            dirty = true;
+        }
+    }
+    if let Some(pass) = &args.admin_pass {
+        if !pass.is_empty() {
+            let salt = random_urlsafe(16);
+            db.admin.password_hash = hash_password(pass, &salt);
+            db.admin.password_salt = salt;
+            custom_pass_applied = true;
+            dirty = true;
+        }
+    }
+    if let Some(obfs) = args.udp_obfs {
+        if db.server.udp_obfs_enabled != obfs {
+            db.server.udp_obfs_enabled = obfs;
+            dirty = true;
+        }
+    }
+    if db.server.udp_obfs_enabled && db.server.udp_obfs_key.is_empty() {
+        db.server.udp_obfs_key = random_urlsafe(24);
+        dirty = true;
     }
     if orchestrator.ensure_crypto_materials(&mut db) {
         dirty = true;
@@ -526,12 +739,14 @@ async fn main() -> anyhow::Result<()> {
     // Handle `--init` / `--gen-config`
     if args.init || args.gen_config {
         println!("================================================================");
-        println!("  LocaPanel v2.0 初始化完成！");
+        println!("  CathaysiaLink 服务端初始化完成");
         println!("================================================================");
         println!("  数据库文件 : {}", db_path.display());
         println!("  面板地址   : {}", db.admin.login_url());
         println!("  管理员账号 : {}", db.admin.username);
-        if let Some(pw) = initial_pw {
+        if custom_pass_applied {
+            println!("  初始密码   : (已按 --admin-pass 参数更新为指定密码)");
+        } else if let Some(pw) = initial_pw {
             println!("  初始密码   : {pw}");
         } else {
             println!("  初始密码   : (已存在旧数据库，如需重置请运行 --reset-admin <新密码>)");
@@ -920,10 +1135,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Listener 1: LocaProto v1.3 Multi-Tenant TCP
+    // Listener 1: CYL-Proto v2 Multi-Tenant TCP
     let tcp_addr = format!("0.0.0.0:{}", db.server.loca_tcp_port);
     let tcp_listener = TcpListener::bind(&tcp_addr).await?;
-    info!("LocaProto v1.3 TCP listening on {tcp_addr}");
+    info!("CYL-Proto v2 TCP listening on {tcp_addr}");
     let rt_tcp = runtime.clone();
     let tcp_task = tokio::spawn(async move {
         loop {
@@ -975,14 +1190,19 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Listener 2: LocaProto v1.3 Multi-Tenant QUIC/UDP
+    // Listener 2: CYL-Proto v2 Multi-Tenant QUIC/UDP (with optional stateless BLAKE3 obfuscation)
     let udp_bind: SocketAddr = format!("0.0.0.0:{}", db.server.loca_udp_port).parse()?;
     let cc_cfg = CongestionConfig {
         target_bps: (db.server.target_bandwidth_mbps.max(10) * 1_000_000) / 8,
         ..Default::default()
     };
-    let quic_endpoint = build_quic_server_endpoint(udp_bind, udp_certs, udp_key, cc_cfg)?;
-    info!("LocaProto v1.3 QUIC/UDP listening on {udp_bind}");
+    let udp_obfs_key = db.server.effective_udp_obfs_key();
+    let quic_endpoint =
+        build_quic_server_endpoint(udp_bind, udp_certs, udp_key, cc_cfg, udp_obfs_key)?;
+    info!(
+        "CYL-Proto v2 QUIC/UDP listening on {udp_bind} (udp_obfs={})",
+        udp_obfs_key.is_some()
+    );
     let rt_udp = runtime.clone();
     let udp_task = tokio::spawn(async move {
         while let Some(incoming) = quic_endpoint.accept().await {
@@ -1059,4 +1279,51 @@ async fn main() -> anyhow::Result<()> {
 
     orchestrator.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod dns_cache_tests {
+    use super::*;
+
+    fn build_sample_dns_query(txid: [u8; 2], host: &str) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&txid);
+        p.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in host.split('.') {
+            p.push(label.len() as u8);
+            p.extend_from_slice(label.as_bytes());
+        }
+        p.push(0x00);
+        p.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+        p
+    }
+
+    fn build_sample_dns_answer(txid: [u8; 2], host: &str, ip: [u8; 4], ttl: u32) -> Vec<u8> {
+        let mut p = build_sample_dns_query(txid, host);
+        p[2] = 0x81;
+        p[3] = 0x80; // QR=1, RCODE=0
+        p[7] = 0x01; // ANCOUNT=1
+        p.extend_from_slice(&[0xC0, 0x0C]); // Name pointer to offset 12
+        p.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // TYPE=A, CLASS=IN
+        p.extend_from_slice(&ttl.to_be_bytes());
+        p.extend_from_slice(&[0x00, 0x04]); // RDLENGTH=4
+        p.extend_from_slice(&ip);
+        p
+    }
+
+    #[test]
+    fn residential_dns_cache_parses_question_ttl_and_rewrites_txid() {
+        let q1 = build_sample_dns_query([0x12, 0x34], "Edge.Example.COM");
+        let (qname, qtype) = parse_dns_question(&q1).expect("valid question");
+        assert_eq!(qname, "edge.example.com");
+        assert_eq!(qtype, 1);
+
+        let a1 = build_sample_dns_answer([0x12, 0x34], "Edge.Example.COM", [1, 2, 3, 4], 120);
+        assert_eq!(extract_dns_cache_ttl(&a1), Some(Duration::from_secs(120)));
+
+        let q2 = build_sample_dns_query([0xAB, 0xCD], "edge.example.com");
+        let a2 = rewrite_dns_txid(&a1, &q2);
+        assert_eq!(&a2[0..2], &[0xAB, 0xCD]);
+        assert_eq!(&a2[2..], &a1[2..]);
+    }
 }

@@ -3,6 +3,7 @@ pub mod manager;
 pub mod tcp_carrier;
 pub mod tls_camo;
 pub mod udp_carrier;
+pub mod udp_obfs;
 
 pub use auth::{
     verify_multi_tenant, AuthToken, ReplayGuard, TenantKey, TenantStatus, VerifiedTenant,
@@ -16,6 +17,7 @@ pub use udp_carrier::{
     accept_server_quic, accept_server_quic_multi, build_quic_server_endpoint, AcceptedQuic,
     DelayBoundedBrutalFactory, TurboUdpCarrier,
 };
+pub use udp_obfs::{ObfsUdpSocket, UdpObfsCodec};
 
 #[cfg(test)]
 mod tests {
@@ -66,11 +68,13 @@ mod tests {
         let tcp_port = tcp_listener.local_addr().unwrap().port();
 
         let (cert_der, key_der, cert_pin) = generate_self_signed_cert("www.microsoft.com").unwrap();
+        let obfs_key = Some(blake3::derive_key("cyl-udp-obfs-v2", psk.as_bytes()));
         let quic_endpoint = build_quic_server_endpoint(
             "127.0.0.1:0".parse().unwrap(),
             vec![cert_der],
             key_der,
             Default::default(),
+            obfs_key,
         )
         .unwrap();
         let udp_port = quic_endpoint.local_addr().unwrap().port();

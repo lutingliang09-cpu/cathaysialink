@@ -13,6 +13,36 @@ pub enum CarrierKind {
     StealthTcp,
 }
 
+/// Logical routing role of a carrier inside a multi-path session.
+/// Reserves clean support for Phase 2 dual-VPS asymmetric uplink/downlink separation
+/// (e.g., premium low-jitter link for Control/Uplink + high-volume link for Bulk Downlink).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierRole {
+    #[default]
+    Bidirectional,
+    ControlUplinkOnly,
+    BulkDownlinkOnly,
+}
+
+impl CarrierRole {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Bidirectional => 0,
+            Self::ControlUplinkOnly => 1,
+            Self::BulkDownlinkOnly => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ControlUplinkOnly,
+            2 => Self::BulkDownlinkOnly,
+            _ => Self::Bidirectional,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CarrierHealth {
@@ -28,6 +58,8 @@ pub enum CarrierHealth {
 pub struct CarrierMetrics {
     pub id: u32,
     pub kind: CarrierKind,
+    #[serde(default)]
+    pub role: CarrierRole,
     pub label: String,
     pub health: CarrierHealth,
     pub srtt_ms: f64,
@@ -48,6 +80,9 @@ pub struct CarrierMetrics {
 pub trait Carrier: Send + Sync {
     fn id(&self) -> u32;
     fn kind(&self) -> CarrierKind;
+    fn role(&self) -> CarrierRole {
+        CarrierRole::Bidirectional
+    }
     fn label(&self) -> String;
     fn created_at(&self) -> Instant;
 

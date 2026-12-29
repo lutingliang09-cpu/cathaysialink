@@ -567,6 +567,7 @@ struct UpdateSettingsReq {
     key_path: Option<String>,
     target_bandwidth_mbps: Option<u64>,
     loca_udp_hop_range: Option<Option<(u16, u16)>>,
+    udp_obfs_enabled: Option<bool>,
     vless_enabled: Option<bool>,
     vless_port: Option<u16>,
     vless_sni: Option<String>,
@@ -615,6 +616,12 @@ async fn api_update_settings(
         }
         if let Some(r) = req.loca_udp_hop_range {
             db.server.loca_udp_hop_range = r;
+        }
+        if let Some(obfs) = req.udp_obfs_enabled {
+            db.server.udp_obfs_enabled = obfs;
+            if obfs && db.server.udp_obfs_key.is_empty() {
+                db.server.udp_obfs_key = crate::store::random_urlsafe(24);
+            }
         }
         if let Some(v) = req.vless_enabled {
             db.server.vless_enabled = v;

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use rand::seq::SliceRandom;
 use rand::Rng;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -18,8 +19,13 @@ use loca_proto::{Frame, ProtoError, Result};
 /// TLS 1.3 ApplicationData record header (`0x17 0x03 0x03`).
 const TLS_CONTENT_APP_DATA: u8 = 0x17;
 const TLS_LEGACY_VER: [u8; 2] = [0x03, 0x03];
-/// AnyTLS-style initial-N-record dynamic padding count to defeat TLS-in-TLS fingerprinting.
-const ANYTLS_PADDED_RECORDS: u64 = 10;
+/// Early-record dynamic padding count to defeat TLS-in-TLS and handshake length fingerprinting.
+const ANYTLS_PADDED_RECORDS: u64 = 16;
+/// RFC 8701 GREASE code points (randomized per connection just like real Chromium/BoringSSL).
+const GREASE_TABLE: &[u16] = &[
+    0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+    0x8a8a, 0x9a9a, 0xaaaa, 0xbaba, 0xcaca, 0xdada, 0xeaea, 0xfafa,
+];
 /// Record plaintext format flags:
 /// - `0x00`: single frame + optional AnyTLS random trailing padding
 /// - `0x01`: coalesced multi-frame batch (`[u16 len][frame]...`) packed up to ~15 KB (standard HTTPS TLS record size!)
@@ -52,8 +58,10 @@ pub fn extract_client_hello_session_id(buf: &[u8]) -> Option<[u8; 32]> {
     Some(sid)
 }
 
-/// Build a realistic Chrome-aligned TLS 1.3 ClientHello carrying `session_id` (32 bytes)
-/// and genuine `sni` so both passive DPI (JA4/SNI) and decoy TLS servers accept it natively.
+/// Build a realistic Chrome 120+-aligned TLS 1.3 ClientHello carrying `session_id` (32 bytes)
+/// and genuine `sni`, with randomized RFC 8701 GREASE values, randomized TLS extension order
+/// (Chrome 106+ permutation), modern extensions (`compress_certificate`, `application_settings`),
+/// and RFC 7685 `padding` to 517 bytes so passive JA4/DPI and decoy TLS servers accept it natively.
 pub fn build_chrome_like_client_hello(sni: &str, session_id: [u8; 32]) -> Vec<u8> {
     let mut rng = rand::thread_rng();
     let mut client_random = [0u8; 32];
@@ -61,105 +69,127 @@ pub fn build_chrome_like_client_hello(sni: &str, session_id: [u8; 32]) -> Vec<u8
     let mut fake_x25519_pub = [0u8; 32];
     rng.fill(&mut fake_x25519_pub);
 
-    let mut exts = BytesMut::with_capacity(256);
+    let g_cipher = *GREASE_TABLE.choose(&mut rng).unwrap();
+    let g_ext_front = *GREASE_TABLE.choose(&mut rng).unwrap();
+    let mut g_ext_back = *GREASE_TABLE.choose(&mut rng).unwrap();
+    while g_ext_back == g_ext_front {
+        g_ext_back = *GREASE_TABLE.choose(&mut rng).unwrap();
+    }
+    let g_group = *GREASE_TABLE.choose(&mut rng).unwrap();
+    let g_ver = *GREASE_TABLE.choose(&mut rng).unwrap();
 
-    // 1. GREASE extension (Chrome signature)
-    exts.put_u16(0x4a4a);
-    exts.put_u16(0);
+    // Build individual extensions so we can permute their order per connection (Chrome 106+ JA4 behavior)
+    let mut perm_exts: Vec<Vec<u8>> = Vec::with_capacity(16);
 
-    // 2. SNI (0x0000)
-    let sni_bytes = sni.as_bytes();
-    exts.put_u16(0x0000);
-    exts.put_u16((sni_bytes.len() + 5) as u16);
-    exts.put_u16((sni_bytes.len() + 3) as u16);
-    exts.put_u8(0x00); // host_name
-    exts.put_u16(sni_bytes.len() as u16);
-    exts.put_slice(sni_bytes);
-
-    // 3. extended_master_secret (0x0017)
-    exts.put_u16(0x0017);
-    exts.put_u16(0);
-
-    // 4. renegotiation_info (0xff01)
-    exts.put_u16(0xff01);
-    exts.put_u16(1);
-    exts.put_u8(0);
-
-    // 5. supported_groups (0x000a): GREASE, x25519, secp256r1, secp384r1
-    exts.put_u16(0x000a);
-    exts.put_u16(10);
-    exts.put_u16(8);
-    exts.put_u16(0x2a2a);
-    exts.put_u16(0x001d);
-    exts.put_u16(0x0017);
-    exts.put_u16(0x0018);
-
-    // 6. ec_point_formats (0x000b)
-    exts.put_u16(0x000b);
-    exts.put_u16(2);
-    exts.put_u8(1);
-    exts.put_u8(0);
-
-    // 7. session_ticket (0x0023)
-    exts.put_u16(0x0023);
-    exts.put_u16(0);
-
-    // 8. ALPN (0x0010): h2, http/1.1
-    exts.put_u16(0x0010);
-    exts.put_u16(14);
-    exts.put_u16(12);
-    exts.put_u8(2);
-    exts.put_slice(b"h2");
-    exts.put_u8(8);
-    exts.put_slice(b"http/1.1");
-
-    // 9. status_request (0x0005)
-    exts.put_u16(0x0005);
-    exts.put_u16(5);
-    exts.put_u8(1);
-    exts.put_u32(0);
-
-    // 10. signature_algorithms (0x000d)
-    exts.put_u16(0x000d);
-    exts.put_u16(18);
-    exts.put_u16(16);
-    for sig in [
-        0x0403u16, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
-    ] {
-        exts.put_u16(sig);
+    // SNI (0x0000)
+    {
+        let mut e = BytesMut::new();
+        let sni_bytes = sni.as_bytes();
+        e.put_u16(0x0000);
+        e.put_u16((sni_bytes.len() + 5) as u16);
+        e.put_u16((sni_bytes.len() + 3) as u16);
+        e.put_u8(0x00);
+        e.put_u16(sni_bytes.len() as u16);
+        e.put_slice(sni_bytes);
+        perm_exts.push(e.to_vec());
+    }
+    // extended_master_secret (0x0017)
+    perm_exts.push(vec![0x00, 0x17, 0x00, 0x00]);
+    // renegotiation_info (0xff01)
+    perm_exts.push(vec![0xff, 0x01, 0x00, 0x01, 0x00]);
+    // supported_groups (0x000a): GREASE, x25519, secp256r1, secp384r1
+    {
+        let mut e = BytesMut::new();
+        e.put_u16(0x000a);
+        e.put_u16(10);
+        e.put_u16(8);
+        e.put_u16(g_group);
+        e.put_u16(0x001d);
+        e.put_u16(0x0017);
+        e.put_u16(0x0018);
+        perm_exts.push(e.to_vec());
+    }
+    // ec_point_formats (0x000b)
+    perm_exts.push(vec![0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // session_ticket (0x0023)
+    perm_exts.push(vec![0x00, 0x23, 0x00, 0x00]);
+    // ALPN (0x0010): h2, http/1.1
+    {
+        let mut e = BytesMut::new();
+        e.put_u16(0x0010);
+        e.put_u16(14);
+        e.put_u16(12);
+        e.put_u8(2);
+        e.put_slice(b"h2");
+        e.put_u8(8);
+        e.put_slice(b"http/1.1");
+        perm_exts.push(e.to_vec());
+    }
+    // status_request (0x0005)
+    perm_exts.push(vec![0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    // signature_algorithms (0x000d)
+    {
+        let mut e = BytesMut::new();
+        e.put_u16(0x000d);
+        e.put_u16(18);
+        e.put_u16(16);
+        for sig in [
+            0x0403u16, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ] {
+            e.put_u16(sig);
+        }
+        perm_exts.push(e.to_vec());
+    }
+    // signed_certificate_timestamp (0x0012)
+    perm_exts.push(vec![0x00, 0x12, 0x00, 0x00]);
+    // compress_certificate (0x001b): brotli (0x0002)
+    perm_exts.push(vec![0x00, 0x1b, 0x00, 0x03, 0x02, 0x00, 0x02]);
+    // application_settings (0x4469): h2
+    perm_exts.push(vec![0x44, 0x69, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2']);
+    // key_share (0x0033): GREASE + X25519
+    {
+        let mut e = BytesMut::new();
+        e.put_u16(0x0033);
+        e.put_u16(43);
+        e.put_u16(41);
+        e.put_u16(g_group);
+        e.put_u16(1);
+        e.put_u8(0);
+        e.put_u16(0x001d);
+        e.put_u16(32);
+        e.put_slice(&fake_x25519_pub);
+        perm_exts.push(e.to_vec());
+    }
+    // psk_key_exchange_modes (0x002d)
+    perm_exts.push(vec![0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
+    // supported_versions (0x002b): GREASE, TLS 1.3, TLS 1.2
+    {
+        let mut e = BytesMut::new();
+        e.put_u16(0x002b);
+        e.put_u16(7);
+        e.put_u8(6);
+        e.put_u16(g_ver);
+        e.put_u16(0x0304);
+        e.put_u16(0x0303);
+        perm_exts.push(e.to_vec());
     }
 
-    // 11. signed_certificate_timestamp (0x0012)
-    exts.put_u16(0x0012);
-    exts.put_u16(0);
+    perm_exts.shuffle(&mut rng);
 
-    // 12. key_share (0x0033): GREASE + X25519
-    exts.put_u16(0x0033);
-    exts.put_u16(43);
-    exts.put_u16(41);
-    exts.put_u16(0x2a2a);
+    let mut exts = BytesMut::with_capacity(384);
+    // Leading GREASE extension
+    exts.put_u16(g_ext_front);
+    exts.put_u16(0);
+    for e in perm_exts {
+        exts.put_slice(&e);
+    }
+    // Trailing GREASE extension (1 zero byte, Chrome signature)
+    exts.put_u16(g_ext_back);
     exts.put_u16(1);
     exts.put_u8(0);
-    exts.put_u16(0x001d);
-    exts.put_u16(32);
-    exts.put_slice(&fake_x25519_pub);
 
-    // 13. psk_key_exchange_modes (0x002d)
-    exts.put_u16(0x002d);
-    exts.put_u16(2);
-    exts.put_u8(1);
-    exts.put_u8(1);
-
-    // 14. supported_versions (0x002b): GREASE, TLS 1.3, TLS 1.2
-    exts.put_u16(0x002b);
-    exts.put_u16(7);
-    exts.put_u8(6);
-    exts.put_u16(0x6a6a);
-    exts.put_u16(0x0304);
-    exts.put_u16(0x0303);
-
-    // ClientHello body
-    let mut body = BytesMut::with_capacity(512);
+    // ClientHello body (before padding)
+    let mut body = BytesMut::with_capacity(560);
     body.put_u16(0x0303); // legacy_version TLS 1.2
     body.put_slice(&client_random);
     body.put_u8(32);
@@ -167,7 +197,7 @@ pub fn build_chrome_like_client_hello(sni: &str, session_id: [u8; 32]) -> Vec<u8
 
     // Chrome-like cipher suites
     let ciphers: &[u16] = &[
-        0x1a1a, // GREASE
+        g_cipher,
         0x1301, // TLS_AES_128_GCM_SHA256
         0x1302, // TLS_AES_256_GCM_SHA384
         0x1303, // TLS_CHACHA20_POLY1305_SHA256
@@ -179,6 +209,16 @@ pub fn build_chrome_like_client_hello(sni: &str, session_id: [u8; 32]) -> Vec<u8
     }
     body.put_u8(1); // compression methods len
     body.put_u8(0); // null compression
+
+    // Pad ClientHello record to 517 bytes (BoringSSL/Chrome RFC 7685 padding behavior)
+    let pre_pad_record_len = 5 + 4 + body.len() + 2 + exts.len();
+    if pre_pad_record_len + 4 < 517 {
+        let pad_bytes = 517 - pre_pad_record_len - 4;
+        exts.put_u16(0x0015); // padding extension
+        exts.put_u16(pad_bytes as u16);
+        exts.put_bytes(0, pad_bytes);
+    }
+
     body.put_u16(exts.len() as u16);
     body.put_slice(&exts);
 
@@ -272,13 +312,16 @@ impl StealthRecordWriter {
             self.scratch.resize(hdr_len, 0);
 
             if need_pad || frames.len() - idx == 1 {
-                // Single-frame record (with AnyTLS dynamic random padding during first 10 records)
+                // Single-frame record: dynamic early-record padding + micro-smoothing for tiny
+                // standalone control frames (<128B) so passive DPI cannot spot sharp 40B/60B spikes.
                 let raw = frames[idx].encode()?;
                 idx += 1;
                 let pad_len: usize = if need_pad {
                     let mut rng = rand::thread_rng();
                     let target: usize = rng.gen_range(420..1360);
                     target.saturating_sub(raw.len()).min(1024)
+                } else if self.anytls_padding && raw.len() < 128 {
+                    rand::thread_rng().gen_range(0..=72)
                 } else {
                     0
                 };

@@ -1,14 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  Activity,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Copy,
-  Cpu,
   Download,
   FileDown,
   FolderOpen,
-  Gauge,
   Globe,
+  Home,
   Minimize2,
   Moon,
   Plus,
@@ -18,9 +18,8 @@ import {
   Route,
   Search,
   Server,
+  Settings,
   Shield,
-  Smartphone,
-  Sparkles,
   Sun,
   Terminal,
   Trash2,
@@ -29,7 +28,6 @@ import {
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { SpeedChart } from "./components/SpeedChart";
 import { QrModal } from "./components/QrModal";
 import { NodeModal } from "./components/NodeModal";
 import { ForcedUpdateModal } from "./components/UpdateModal";
@@ -43,11 +41,10 @@ import type {
   RouteTestResult,
   RoutingPreset,
   SmartImportResult,
-  TelemetryPoint,
   UpdateStatusSnapshot,
 } from "./types";
 
-type TabId = "dashboard" | "nodes" | "multiport" | "routing" | "diagnostics";
+type TabId = "home" | "nodes" | "routing" | "settings";
 
 const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -59,8 +56,8 @@ function formatRate(bps: number): string {
 }
 
 function formatBytes(b: number): string {
-  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 ** 3)).toFixed(2)} GB`;
-  if (b >= 1024 * 1024) return `${(b / (1024 ** 2)).toFixed(1)} MB`;
+  if (b >= 1024 * 1024 * 1024) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / 1024 ** 2).toFixed(1)} MB`;
   if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
   return `${b} B`;
 }
@@ -73,10 +70,9 @@ function formatUptime(sec: number): string {
 }
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<TabId>("dashboard");
+  const [tab, setTab] = useState<TabId>("home");
   const [dash, setDash] = useState<DashboardSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [showQr, setShowQr] = useState(false);
   const [editingNode, setEditingNode] = useState<NodeConfig | null | undefined>(undefined);
   const [uriInput, setUriInput] = useState("");
@@ -85,21 +81,27 @@ export const App: React.FC = () => {
   const [busyPower, setBusyPower] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Routing form draft & live rule tester
+  // Routing form & rule tester
   const [proxyDomainsText, setProxyDomainsText] = useState("");
   const [directDomainsText, setDirectDomainsText] = useState("");
   const [routeTestInput, setRouteTestInput] = useState("www.baidu.com");
   const [routeTestRes, setRouteTestRes] = useState<RouteTestResult | null>(null);
   const [syncingSubs, setSyncingSubs] = useState(false);
+
+  // Secondary collapsible panels
+  const [showMultiPort, setShowMultiPort] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [newMpTarget, setNewMpTarget] = useState("");
   const [newMpPort, setNewMpPort] = useState(20001);
   const [newMpLan, setNewMpLan] = useState(false);
+
+  // Updater state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3000);
   };
 
   const refreshAll = async () => {
@@ -114,7 +116,7 @@ export const App: React.FC = () => {
       setProxyDomainsText(s.routing.custom_proxy_domains.join("\n"));
       setDirectDomainsText(s.routing.custom_direct_domains.join("\n"));
     } catch (e) {
-      notify(`读取引擎状态失败: ${String(e)}`);
+      notify(`读取状态失败: ${String(e)}`);
     }
   };
 
@@ -123,12 +125,7 @@ export const App: React.FC = () => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     listen<DashboardSnapshot>("telemetry-tick", (ev) => {
-      const snap = ev.payload;
-      setDash(snap);
-      const rxMbps = snap.telemetry ? (snap.telemetry.rx_bps * 8) / 1_000_000 : 0;
-      const txMbps = snap.telemetry ? (snap.telemetry.tx_bps * 8) / 1_000_000 : 0;
-      const p0Ms = snap.telemetry ? snap.telemetry.p0_latency_ms : 0;
-      setHistory((prev) => [...prev.slice(-44), { rxMbps, txMbps, p0Ms }]);
+      setDash(ev.payload);
     }).then((u) => {
       unlisten = u;
     });
@@ -163,7 +160,12 @@ export const App: React.FC = () => {
       ? activeNode.name
       : activeLegacy
         ? `${activeLegacy.name} (${activeLegacy.protocol.toUpperCase()})`
-        : "尚未导入国家线路或节点";
+        : "未选择节点";
+
+  const totalNodesCount =
+    (settings?.subscriptions?.length ?? 0) +
+    (settings?.nodes?.length ?? 0) +
+    (settings?.legacy_nodes?.length ?? 0);
 
   const updateSettings = async (patch: Partial<AppSettings>, silent = false) => {
     if (!settings) return;
@@ -172,7 +174,7 @@ export const App: React.FC = () => {
     if (!isTauri()) return;
     try {
       await invoke("save_settings", { settings: next });
-      if (!silent) notify("设置已保存");
+      if (!silent) notify("已保存");
     } catch (e) {
       notify(`保存失败: ${String(e)}`);
     }
@@ -185,16 +187,16 @@ export const App: React.FC = () => {
       if (dash?.running) {
         const snap = await invoke<DashboardSnapshot>("stop_proxy");
         setDash(snap);
-        notify("已断开代理并还原 Windows 系统代理");
+        notify("已断开连接");
       } else {
         const snap = await invoke<DashboardSnapshot>("start_proxy", {
           nodeId: activeTargetId,
         });
         setDash(snap);
-        notify(`已启动连接: ${snap.active_node_name ?? ""}`);
+        notify(`已连接: ${snap.active_node_name ?? ""}`);
       }
     } catch (e) {
-      notify(`连接操作失败: ${String(e)}`);
+      notify(`操作失败: ${String(e)}`);
     } finally {
       setBusyPower(false);
     }
@@ -207,7 +209,7 @@ export const App: React.FC = () => {
       const res = await invoke<SmartImportResult>("import_smart", { input: text });
       setUriInput("");
       await refreshAll();
-      notify(`导入成功 [${res.kind.toUpperCase()}]: ${res.name}`);
+      notify(`已导入: ${res.name}`);
     } catch (e) {
       notify(`导入失败: ${String(e)}`);
     }
@@ -219,9 +221,9 @@ export const App: React.FC = () => {
     try {
       await invoke("refresh_subscriptions");
       await refreshAll();
-      notify("全部国家团队订阅已同步最新到期日、流量与出站配置");
+      notify("订阅已更新");
     } catch (e) {
-      notify(`同步订阅失败: ${String(e)}`);
+      notify(`同步失败: ${String(e)}`);
     } finally {
       setSyncingSubs(false);
     }
@@ -231,16 +233,16 @@ export const App: React.FC = () => {
     if (!settings || !isTauri()) return;
     const allTargets = [
       ...(settings.subscriptions ?? []).map((s) => ({ id: s.id, label: s.name, flag: s.flag })),
-      ...(settings.nodes ?? []).map((n) => ({ id: n.id, label: n.name, flag: "⚡" })),
+      ...(settings.nodes ?? []).map((n) => ({ id: n.id, label: n.name, flag: "" })),
     ];
     const picked = allTargets.find((t) => t.id === newMpTarget) ?? allTargets[0];
     if (!picked) {
-      notify("请先导入至少一条国家线路或 loca:// 节点");
+      notify("请先添加至少一个节点或订阅");
       return;
     }
     const existing = settings.multi_port_bindings ?? [];
     if (existing.some((b) => b.local_port === newMpPort)) {
-      notify(`本地端口 :${newMpPort} 已被占用，请更换端口号`);
+      notify(`端口 :${newMpPort} 已被占用`);
       return;
     }
     const binding: MultiPortBinding = {
@@ -256,7 +258,7 @@ export const App: React.FC = () => {
     await invoke("save_multi_port_bindings", { bindings: next });
     setNewMpPort(newMpPort + 1);
     await refreshAll();
-    notify(`已添加多国采集端口 :${binding.local_port} -> ${binding.flag} ${binding.label}`);
+    notify(`已添加端口 :${binding.local_port}`);
   };
 
   const handleToggleMultiPort = async (id: string, start: boolean) => {
@@ -264,7 +266,7 @@ export const App: React.FC = () => {
     try {
       const snap = await invoke<DashboardSnapshot>("toggle_multi_port", { id, start });
       setDash(snap);
-      notify(start ? "多国采集端口已启动" : "多国采集端口已停止");
+      notify(start ? "独立端口已启动" : "独立端口已停止");
     } catch (e) {
       notify(`操作失败: ${String(e)}`);
     }
@@ -276,7 +278,7 @@ export const App: React.FC = () => {
     const next = (settings.multi_port_bindings ?? []).filter((b) => b.id !== id);
     await invoke("save_multi_port_bindings", { bindings: next });
     await refreshAll();
-    notify("已移除该多端口映射");
+    notify("已移除端口映射");
   };
 
   const handlePasteClipboard = async () => {
@@ -286,17 +288,18 @@ export const App: React.FC = () => {
       if (
         !t.startsWith("http://") &&
         !t.startsWith("https://") &&
+        !t.startsWith("cyl://") &&
         !t.startsWith("loca://") &&
         !t.startsWith("vless://") &&
         !t.startsWith("hysteria2://") &&
         !t.startsWith("hy2://")
       ) {
-        notify("剪贴板中未检测到团队订阅链接或 loca:// / vless:// / hysteria2:// 链接");
+        notify("剪贴板中未检测到有效订阅或节点链接");
         return;
       }
       await handleImportUri(t);
     } catch {
-      notify("无法读取剪贴板，请直接粘贴到输入框后导入");
+      notify("无法读取剪贴板，请手动粘贴");
     }
   };
 
@@ -308,11 +311,11 @@ export const App: React.FC = () => {
       setProbes((p) => ({ ...p, [nodeId]: res }));
       notify(
         res.ok
-          ? `测速完成: TCP ${res.tcp_rtt_ms ?? "-"}ms | UDP ${res.udp_rtt_ms ?? "-"}ms | 出口 ${res.exit_ip ?? "未知"}`
-          : `节点不可达: ${res.error ?? "超时"}`
+          ? `TCP ${res.tcp_rtt_ms ?? "-"}ms · UDP ${res.udp_rtt_ms ?? "-"}ms${res.exit_ip ? ` · ${res.exit_ip}` : ""}`
+          : `连接测试失败: ${res.error ?? "超时"}`
       );
     } catch (e) {
-      notify(`测速异常: ${String(e)}`);
+      notify(`测试异常: ${String(e)}`);
     } finally {
       setProbingId(null);
     }
@@ -332,7 +335,7 @@ export const App: React.FC = () => {
     if (isTauri()) {
       await invoke("set_engine_mode", { mode });
     }
-    notify(`已切换传输策略: ${label}`);
+    notify(`传输模式: ${label}`);
   };
 
   const applyRoutingPreset = async (preset: RoutingPreset, label: string) => {
@@ -342,7 +345,7 @@ export const App: React.FC = () => {
     if (isTauri()) {
       await invoke("set_routing_preset", { preset });
     }
-    notify(`分流规则已实时热切 -> ${label}`);
+    notify(`分流模式: ${label}`);
   };
 
   const runRouteTest = async (customInput?: string) => {
@@ -353,13 +356,8 @@ export const App: React.FC = () => {
       const res = await invoke<RouteTestResult>("test_route", { input: q });
       setRouteTestRes(res);
     } catch (e) {
-      notify(`分流测试失败: ${String(e)}`);
+      notify(`测试失败: ${String(e)}`);
     }
-  };
-
-  const handleMinimizeToTray = async () => {
-    if (!isTauri()) return;
-    await invoke("hide_to_tray");
   };
 
   const handleCheckUpdate = async () => {
@@ -369,11 +367,11 @@ export const App: React.FC = () => {
       const st = await invoke<UpdateStatusSnapshot>("check_for_update", { manual: true });
       await refreshAll();
       if (st.phase === "ready_to_install") {
-        notify(`新版本 v${st.latest_version} 已在后台下载校验完毕，点击即可立即安装！`);
+        notify(`新版本 v${st.latest_version} 已下载完成，可点击安装`);
       } else if (st.phase === "up_to_date") {
         notify(`当前已是最新版本 v${st.current_version}`);
       } else if (st.phase === "error") {
-        notify(st.error ?? "检测更新失败（请先连接代理后再试）");
+        notify(st.error ?? "检查更新失败");
       }
     } catch (e) {
       notify(`检查更新失败: ${String(e)}`);
@@ -389,7 +387,7 @@ export const App: React.FC = () => {
       await invoke("install_ready_update");
     } catch (e) {
       setInstallingUpdate(false);
-      notify(`启动安装程序失败: ${String(e)}`);
+      notify(`启动安装失败: ${String(e)}`);
     }
   };
 
@@ -406,59 +404,52 @@ export const App: React.FC = () => {
     !upd.force_update &&
     upd.dismissed_version !== upd.latest_version;
   const showForcedModal = upd?.phase === "ready_to_install" && upd.force_update;
+  const displayRttMs = tele ? (tele.p0_latency_ms > 0 ? tele.p0_latency_ms : tele.avg_rtt_ms) : 0;
 
   return (
     <div className="app-shell">
-      {/* Left Navigation Rail */}
+      {/* Left Navigation Rail (4 lightweight tabs) */}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-badge">
-            <Zap size={18} strokeWidth={2.5} />
+            <Zap size={16} strokeWidth={2.4} />
           </div>
           <div>
             <div className="brand-title">CathaysiaLink</div>
-            <div className="brand-sub">CYL v{upd?.current_version ?? "2.1.0"} · 跨境专线</div>
+            <div className="brand-sub mono">v{upd?.current_version ?? "2.1.0"}</div>
           </div>
         </div>
 
         <nav className="nav-list">
           <button
-            className={`nav-item ${tab === "dashboard" ? "active" : ""}`}
-            onClick={() => setTab("dashboard")}
+            className={`nav-item ${tab === "home" ? "active" : ""}`}
+            onClick={() => setTab("home")}
           >
-            <Gauge size={16} /> 总控驾驶舱
+            <Home size={16} /> 首页
           </button>
           <button
             className={`nav-item ${tab === "nodes" ? "active" : ""}`}
             onClick={() => setTab("nodes")}
           >
-            <Server size={16} /> 国家线路与节点
-            <span className="badge" style={{ marginLeft: "auto", padding: "1px 7px" }}>
-              {(settings?.subscriptions?.length ?? 0) +
-                (settings?.nodes?.length ?? 0) +
-                (settings?.legacy_nodes?.length ?? 0)}
-            </span>
-          </button>
-          <button
-            className={`nav-item ${tab === "multiport" ? "active" : ""}`}
-            onClick={() => setTab("multiport")}
-          >
-            <Cpu size={16} /> 多国并发采集
-            <span className="badge cyan" style={{ marginLeft: "auto", padding: "1px 7px" }}>
-              {dash?.multi_ports?.filter((m) => m.running).length ?? 0}
+            <Server size={16} /> 节点
+            <span className="badge mono" style={{ marginLeft: "auto", padding: "1px 7px" }}>
+              {totalNodesCount}
             </span>
           </button>
           <button
             className={`nav-item ${tab === "routing" ? "active" : ""}`}
             onClick={() => setTab("routing")}
           >
-            <Route size={16} /> 分流与 DNS
+            <Route size={16} /> 分流
           </button>
           <button
-            className={`nav-item ${tab === "diagnostics" ? "active" : ""}`}
-            onClick={() => setTab("diagnostics")}
+            className={`nav-item ${tab === "settings" ? "active" : ""}`}
+            onClick={() => setTab("settings")}
           >
-            <Terminal size={16} /> 诊断与调优
+            <Settings size={16} /> 设置
+            {upd?.phase === "ready_to_install" && (
+              <span className="dot online" style={{ marginLeft: "auto" }} />
+            )}
           </button>
         </nav>
 
@@ -466,231 +457,138 @@ export const App: React.FC = () => {
           <div className="status-pill">
             <span className={`dot ${dash?.running ? "online" : ""}`} />
             <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              <div style={{ fontWeight: 600 }}>
-                {dash?.running ? tele?.active_engine ?? "已连接" : "引擎待机"}
-              </div>
+              <div style={{ fontWeight: 600 }}>{dash?.running ? "已连接" : "未连接"}</div>
               <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {dash?.running
-                  ? `:${dash.local_port} · ${formatUptime(dash.uptime_secs)}`
-                  : `本地端口 :${settings?.local_port ?? 10808}`}
+                :{dash?.local_port ?? settings?.local_port ?? 10808}
+                {dash?.running ? ` · ${formatUptime(dash.uptime_secs)}` : ""}
               </div>
             </div>
           </div>
 
-          <button
-            className={`btn ${upd?.phase === "ready_to_install" ? "btn-cyan" : ""}`}
-            style={{ width: "100%", justifyContent: "space-between", padding: "7px 10px" }}
-            disabled={checkingUpdate || installingUpdate}
-            onClick={() =>
-              upd?.phase === "ready_to_install"
-                ? void handleInstallReadyUpdate()
-                : void handleCheckUpdate()
-            }
-          >
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-              {upd?.phase === "ready_to_install" ? (
-                <Download size={14} />
-              ) : (
-                <Sparkles size={14} />
-              )}
-              {upd?.phase === "ready_to_install"
-                ? `立即安装 v${upd.latest_version}`
-                : upd?.phase === "downloading"
-                  ? `后台下载中 ${upd.total_bytes > 0 ? `${Math.round((upd.downloaded_bytes / upd.total_bytes) * 100)}%` : "..."}`
-                  : checkingUpdate
-                    ? "正在检查更新..."
-                    : `检查更新 (v${upd?.current_version ?? "2.1.0"})`}
-            </span>
-          </button>
-
-          <button
-            className="btn"
-            style={{ width: "100%", justifyContent: "space-between", padding: "7px 10px" }}
-            onClick={handleMinimizeToTray}
-          >
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-              <Minimize2 size={14} /> 最小化到系统托盘
-            </span>
-          </button>
-
-          <button
-            className="btn"
-            style={{ width: "100%", justifyContent: "space-between", padding: "7px 10px" }}
-            onClick={() =>
-              updateSettings(
-                { theme: settings?.theme === "light" ? "dark" : "light" },
-                true
-              )
-            }
-          >
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-              {settings?.theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
-              {settings?.theme === "light" ? "切换深色驾驶舱" : "切换浅色模式"}
-            </span>
-          </button>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              className="btn"
+              style={{ flex: 1, padding: "6px 8px", fontSize: 12 }}
+              title="隐藏到系统托盘"
+              onClick={() => isTauri() && void invoke("hide_to_tray")}
+            >
+              <Minimize2 size={13} /> 托盘
+            </button>
+            <button
+              className="btn"
+              style={{ flex: 1, padding: "6px 8px", fontSize: 12 }}
+              onClick={() =>
+                updateSettings(
+                  { theme: settings?.theme === "light" ? "dark" : "light" },
+                  true
+                )
+              }
+            >
+              {settings?.theme === "light" ? <Moon size={13} /> : <Sun size={13} />}
+              {settings?.theme === "light" ? "深色" : "浅色"}
+            </button>
+          </div>
         </div>
       </aside>
 
-      {/* Main Page View */}
+      {/* Main Content */}
       <main className="main-content">
-        {/* Zero-Wait Optional Update Ready Banner (only shown AFTER silent download & SHA-256 pass!) */}
         {showOptionalBanner && upd && (
           <div
             className="card"
             style={{
-              borderColor: "rgba(16, 185, 129, 0.55)",
-              background: "rgba(16, 185, 129, 0.1)",
+              borderColor: "rgba(16, 185, 129, 0.42)",
+              background: "var(--accent-soft)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 12,
-              padding: "11px 16px",
-              marginBottom: 14,
+              padding: "10px 14px",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <Download size={18} color="#34d399" />
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 13.5 }}>
-                  CathaysiaLink 新版本 <span className="mono">v{upd.latest_version}</span> 已在后台下载就绪（SHA-256 校验通过）
-                </div>
-                {upd.release_notes && (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                    {upd.release_notes.split("\n")[0]}
-                  </div>
-                )}
-              </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <Download size={15} color="var(--accent)" />
+              <span>
+                新版本 <b className="mono">v{upd.latest_version}</b> 已准备就绪
+              </span>
             </div>
-            <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
-              <button
-                className="btn"
-                style={{ padding: "6px 10px", fontSize: 12 }}
-                onClick={handleDismissOptionalUpdate}
-              >
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn" style={{ padding: "5px 10px" }} onClick={handleDismissOptionalUpdate}>
                 稍后
               </button>
               <button
                 className="btn btn-primary"
-                style={{ padding: "6px 12px", fontSize: 12 }}
+                style={{ padding: "5px 12px" }}
                 disabled={installingUpdate}
                 onClick={() => void handleInstallReadyUpdate()}
               >
-                <Download size={13} /> {installingUpdate ? "正在安装..." : "立即更新"}
+                {installingUpdate ? "安装中" : "立即更新"}
               </button>
             </div>
           </div>
         )}
 
-        {tab === "dashboard" && (
+        {/* PAGE 1: HOME (Minimalist: Power + Rate + Latency + Routing + Local Toggles) */}
+        {tab === "home" && (
           <>
-            <div className="page-header">
-              <div>
-                <div className="page-title">晚高峰抗丢包总控驾驶舱</div>
-                <div className="page-desc">
-                  TurboUDP 滑窗 FEC + Multi-TCP 并发条带双引擎无感热切 · 专为 TikTok Live 采集与手机刷播优化
-                </div>
-              </div>
-              <button className="btn btn-cyan" onClick={() => setShowQr(true)}>
-                <QrCode size={15} /> Shadowrocket 手机扫码
-              </button>
-            </div>
-
-            {/* Rejection Alert (Expired / Quota Exceeded / Disabled Line) */}
             {dash?.reject_reason && (
               <div
                 className="card"
                 style={{
-                  borderColor: "rgba(239,68,68,0.65)",
-                  background: "rgba(239,68,68,0.12)",
+                  borderColor: "rgba(239,68,68,0.5)",
+                  background: "rgba(239,68,68,0.1)",
                   color: "#fca5a5",
-                  fontWeight: 600,
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  padding: "10px 14px",
                 }}
               >
-                <span>⚠️ 服务端拒绝连接：{dash.reject_reason}</span>
-                <button className="btn btn-sm" onClick={handleRefreshSubs}>
-                  刷新线路状态
+                <span>连接被拒绝：{dash.reject_reason}</span>
+                <button className="btn" style={{ padding: "5px 10px" }} onClick={handleRefreshSubs}>
+                  刷新订阅
                 </button>
               </div>
             )}
 
-            {/* Hero Control Card */}
+            {/* Primary Connect Card */}
             <div className="card hero-card">
               <div className="hero-left">
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <span style={{ fontSize: 17, fontWeight: 700 }}>{activeTargetTitle}</span>
-                  {activeSub && (
-                    <span className="badge cyan">{activeSub.outbound_mode}</span>
-                  )}
-                  {!activeSub && activeNode?.region_tag && (
-                    <span className="badge cyan">{activeNode.region_tag}</span>
-                  )}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 18, fontWeight: 700 }}>{activeTargetTitle}</span>
                   {dash?.running && (
-                    <span
-                      className={`badge ${
-                        dash.failover_to_sidecar || tele?.udp_failover_active ? "amber" : "emerald"
-                      }`}
-                    >
-                      <Activity size={12} /> {dash.active_protocol_label}
+                    <span className={`badge ${dash.failover_to_sidecar ? "amber" : "emerald"}`}>
+                      {dash.active_protocol_label}
                     </span>
                   )}
                 </div>
-                <div className="hero-badges mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {activeSub ? (
                     <>
-                      <span>通道: {activeSub.masked_endpoint} (已掩码保护)</span>
-                      <span>
-                        · 到期:{" "}
-                        {activeSub.remaining_days !== null
-                          ? activeSub.remaining_days >= 0
-                            ? `剩余 ${activeSub.remaining_days} 天`
-                            : "已到期"
-                          : "永不过期"}
-                      </span>
-                      <span>
-                        · 流量:{" "}
-                        {formatBytes(activeSub.used_up_bytes + activeSub.used_down_bytes)}
-                        {activeSub.quota_bytes > 0
-                          ? ` / ${formatBytes(activeSub.quota_bytes)}`
-                          : " (不限)"}
-                      </span>
-                      {(activeSub.vless_uri || activeSub.hy2_uri) && (
-                        <span>
-                          · 故障热备: {activeSub.vless_uri ? "VLESS " : ""}
-                          {activeSub.hy2_uri ? "Hy2" : ""}
-                        </span>
-                      )}
+                      {activeSub.outbound_mode}
+                      {" · "}
+                      {activeSub.remaining_days !== null
+                        ? activeSub.remaining_days >= 0
+                          ? `剩余 ${activeSub.remaining_days} 天`
+                          : "已过期"
+                        : "长期有效"}
+                      {" · 已用 "}
+                      {formatBytes(activeSub.used_up_bytes + activeSub.used_down_bytes)}
+                      {activeSub.quota_bytes > 0 ? ` / ${formatBytes(activeSub.quota_bytes)}` : ""}
                     </>
                   ) : activeNode ? (
                     <>
-                      <span>
-                        {activeNode.server_host}:{activeNode.tcp_port}
-                      </span>
-                      <span>· UDP:{activeNode.udp_port}</span>
-                      <span>
-                        ·{" "}
-                        {activeNode.camouflage.type === "own_cert"
-                          ? `自有真证书 (${activeNode.camouflage.domain})`
-                          : `免域名借壳 (${activeNode.camouflage.decoy_host})`}
-                      </span>
-                      {activeNode.tuning.udp_hop_range && (
-                        <span>
-                          · 跳端口 {activeNode.tuning.udp_hop_range[0]}-
-                          {activeNode.tuning.udp_hop_range[1]}
-                        </span>
-                      )}
+                      {activeNode.server_host}:{activeNode.tcp_port}
+                      {activeNode.camouflage.type === "own_cert"
+                        ? ` · TLS (${activeNode.camouflage.domain})`
+                        : " · 伪装模式"}
                     </>
                   ) : activeLegacy ? (
-                    <span>
-                      兼容 3x-ui 节点 · {activeLegacy.protocol.toUpperCase()} ·{" "}
-                      {activeLegacy.server_display}
-                    </span>
+                    <>
+                      {activeLegacy.protocol.toUpperCase()} · {activeLegacy.server_display}
+                    </>
                   ) : (
-                    <span>
-                      请前往「国家线路与节点」粘贴 CathaysiaPanel 团队订阅链接或 cyl:// / loca:// / vless:// / hysteria2:// 链接
-                    </span>
+                    <span>请先在「节点」页导入订阅或添加节点</span>
                   )}
                 </div>
               </div>
@@ -701,290 +599,170 @@ export const App: React.FC = () => {
                 onClick={togglePower}
               >
                 <Power size={16} />
-                {busyPower ? "切换中..." : dash?.running ? "断开连接" : "启动极速代理"}
+                {busyPower ? "处理中" : dash?.running ? "断开" : "连接"}
               </button>
             </div>
 
-            {/* Local Interception & V2rayN Quick Routing Bar */}
-            <div className="toggle-bar">
-              <button
-                className={`toggle-chip ${settings?.system_proxy ? "on" : ""}`}
-                onClick={async () => {
-                  const next = !settings?.system_proxy;
-                  if (settings) setSettings({ ...settings, system_proxy: next });
-                  if (isTauri()) await invoke("toggle_system_proxy", { enable: next });
-                  notify(next ? "系统代理已启用" : "系统代理已清除");
-                }}
-              >
-                <Globe size={14} /> 系统代理 {settings?.system_proxy ? "已启用" : "关闭"}
-              </button>
-              <button
-                className={`toggle-chip ${settings?.tun_enabled ? "on" : ""}`}
-                onClick={() => updateSettings({ tun_enabled: !settings?.tun_enabled })}
-              >
-                <Shield size={14} /> WinTun 虚拟网卡 {settings?.tun_enabled ? "已开启" : "关闭"}
-              </button>
-              <button
-                className={`toggle-chip ${settings?.lan_share ? "on" : ""}`}
-                onClick={() => updateSettings({ lan_share: !settings?.lan_share })}
-              >
-                <Wifi size={14} /> 局域网共享 ({dash?.shadowrocket_lan.lan_ip ?? "0.0.0.0"}:{settings?.local_port ?? 10808})
-              </button>
-            </div>
-
-            {/* V2rayN-Style 1-Click Live Split-Routing Switcher */}
-            <div className="card" style={{ padding: "10px 14px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 12.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
-                <Route size={14} color="#10b981" /> 自动分流（实时热切换）：
-              </span>
-              {(
-                [
-                  ["bypass_cn", "绕过大陆 (推荐)"],
-                  ["global", "全局代理"],
-                  ["tik_tok_only", "仅 TikTok / 规则"],
-                  ["direct", "全部直连"],
-                ] as [RoutingPreset, string][]
-              ).map(([preset, label]) => {
-                const activePreset = dash?.routing_preset ?? settings?.routing.preset ?? "bypass_cn";
-                return (
-                  <button
-                    key={preset}
-                    className={`toggle-chip ${activePreset === preset ? "on" : ""}`}
-                    style={{ padding: "5px 11px", fontSize: 12 }}
-                    onClick={() => applyRoutingPreset(preset, label)}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-              <span className="badge mono" style={{ marginLeft: "auto" }}>
-                直连 {dash?.direct_hits ?? 0} · 代理 {dash?.proxy_hits ?? 0}
-              </span>
-            </div>
-
-            {/* 6 Live Telemetry KPI Cards */}
-            <div className="metrics-grid">
+            {/* 3 Core Stats: Throughput, Latency, Status */}
+            <div className="stats-row">
               <div className="metric-box">
-                <span className="metric-label">实时下行 / 上行</span>
+                <span className="metric-label">实时速率</span>
                 <span className="metric-value mono" style={{ color: "var(--accent)" }}>
-                  {formatRate(tele?.rx_bps ?? 0)}
-                </span>
-                <span className="metric-sub mono">↑ {formatRate(tele?.tx_bps ?? 0)}</span>
-              </div>
-              <div className="metric-box">
-                <span className="metric-label">P0 采集 API 延迟</span>
-                <span className="metric-value mono" style={{ color: "var(--accent-cyan)" }}>
-                  {(tele?.p0_latency_ms ?? 0).toFixed(1)} ms
+                  ↓ {formatRate(tele?.rx_bps ?? 0)}
                 </span>
                 <span className="metric-sub mono">
-                  抖动 ±{(tele?.jitter_ms ?? 0).toFixed(1)} ms
+                  ↑ {formatRate(tele?.tx_bps ?? 0)} · 累计 {formatBytes((tele?.rx_bytes_total ?? 0) + (tele?.tx_bytes_total ?? 0))}
                 </span>
               </div>
               <div className="metric-box">
-                <span className="metric-label">线路实时丢包率</span>
-                <span
-                  className="metric-value mono"
-                  style={{
-                    color: (tele?.packet_loss_pct ?? 0) > 10 ? "var(--accent-amber)" : "var(--text)",
+                <span className="metric-label">网络延迟</span>
+                <span className="metric-value mono" style={{ color: "var(--accent-cyan)" }}>
+                  {dash?.running ? `${displayRttMs.toFixed(0)} ms` : "--"}
+                </span>
+                <span className="metric-sub mono">
+                  {dash?.running
+                    ? `抖动 ±${(tele?.jitter_ms ?? 0).toFixed(0)} ms · 丢包 ${(tele?.packet_loss_pct ?? 0).toFixed(1)}%`
+                    : "连接后显示"}
+                </span>
+              </div>
+              <div className="metric-box">
+                <span className="metric-label">连接状态</span>
+                <span className="metric-value mono">
+                  {dash?.running ? formatUptime(dash.uptime_secs) : "待机"}
+                </span>
+                <span className="metric-sub mono">
+                  {dash?.running
+                    ? `本地 :${dash.local_port} · 活跃连接 ${tele?.active_streams ?? 0}`
+                    : `本地端口 :${settings?.local_port ?? 10808}`}
+                </span>
+              </div>
+            </div>
+
+            {/* Quick Routing Switcher */}
+            <div className="card" style={{ padding: "12px 16px" }}>
+              <div className="section-head" style={{ marginBottom: 10 }}>
+                <span className="section-title" style={{ fontSize: 13 }}>
+                  <Route size={14} color="var(--accent)" /> 分流模式
+                </span>
+                <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  直连 {dash?.direct_hits ?? 0} · 代理 {dash?.proxy_hits ?? 0}
+                </span>
+              </div>
+              <div className="toggle-bar">
+                {(
+                  [
+                    ["bypass_cn", "绕过大陆"],
+                    ["global", "全局代理"],
+                    ["tik_tok_only", "规则代理"],
+                    ["direct", "全部直连"],
+                  ] as [RoutingPreset, string][]
+                ).map(([preset, label]) => {
+                  const activePreset = dash?.routing_preset ?? settings?.routing.preset ?? "bypass_cn";
+                  return (
+                    <button
+                      key={preset}
+                      className={`toggle-chip ${activePreset === preset ? "on" : ""}`}
+                      onClick={() => applyRoutingPreset(preset, label)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Local Proxy & LAN Share Bar */}
+            <div className="card" style={{ padding: "12px 16px" }}>
+              <div className="toggle-bar">
+                <button
+                  className={`toggle-chip ${settings?.system_proxy ? "on" : ""}`}
+                  onClick={async () => {
+                    const next = !settings?.system_proxy;
+                    if (settings) setSettings({ ...settings, system_proxy: next });
+                    if (isTauri()) await invoke("toggle_system_proxy", { enable: next });
+                    notify(next ? "系统代理已开启" : "系统代理已关闭");
                   }}
                 >
-                  {(tele?.packet_loss_pct ?? 0).toFixed(1)}%
-                </span>
-                <span className="metric-sub mono">平均 RTT {(tele?.avg_rtt_ms ?? 0).toFixed(0)} ms</span>
+                  <Globe size={14} /> 系统代理
+                </button>
+                <button
+                  className={`toggle-chip ${settings?.tun_enabled ? "on" : ""}`}
+                  onClick={() => updateSettings({ tun_enabled: !settings?.tun_enabled })}
+                >
+                  <Shield size={14} /> 虚拟网卡
+                </button>
+                <button
+                  className={`toggle-chip ${settings?.lan_share ? "on" : ""}`}
+                  onClick={() => updateSettings({ lan_share: !settings?.lan_share })}
+                >
+                  <Wifi size={14} /> 局域网共享
+                  {settings?.lan_share && dash?.shadowrocket_lan.lan_ip
+                    ? ` (${dash.shadowrocket_lan.lan_ip}:${settings.local_port})`
+                    : ""}
+                </button>
+                <button
+                  className="btn btn-cyan"
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => setShowQr(true)}
+                >
+                  <QrCode size={14} /> 共享二维码
+                  {(dash?.lan_devices.length ?? 0) > 0 && (
+                    <span className="badge emerald mono" style={{ padding: "0 6px" }}>
+                      {dash!.lan_devices.length}
+                    </span>
+                  )}
+                </button>
               </div>
-              <div className="metric-box">
-                <span className="metric-label">GF(2⁸) FEC 修复</span>
-                <span className="metric-value mono">{tele?.fec_recovered_frames ?? 0}</span>
-                <span className="metric-sub mono">
-                  冗余包 {tele?.fec_emitted_frames ?? 0} · 对冲 {tele?.hedged_frames ?? 0}
-                </span>
-              </div>
-              <div className="metric-box">
-                <span className="metric-label">UDP↔TCP 热切次数</span>
-                <span className="metric-value mono">{tele?.failover_count ?? 0}</span>
-                <span className="metric-sub">
-                  活跃流 {tele?.active_streams ?? 0} (P0:{tele?.p0_frames_sent ?? 0})
-                </span>
-              </div>
-              <div className="metric-box">
-                <span className="metric-label">局域网接入手机</span>
-                <span className="metric-value mono" style={{ color: "var(--accent-cyan)" }}>
-                  {dash?.lan_devices.length ?? 0} 台
-                </span>
-                <span className="metric-sub mono">
-                  总计 {formatBytes((tele?.rx_bytes_total ?? 0) + (tele?.tx_bytes_total ?? 0))}
-                </span>
-              </div>
-            </div>
-
-            {/* Real-Time Speed Chart + LAN Phones Panel */}
-            <div className="two-col">
-              <div className="card">
-                <div className="section-head">
-                  <div className="section-title">
-                    <Activity size={15} color="#10b981" /> 实时晚高峰吞吐遥测曲线
-                  </div>
-                  <span className="badge mono">
-                    P0:{tele?.p0_frames_sent ?? 0} · P1:{tele?.p1_frames_sent ?? 0} · P2:{tele?.p2_frames_sent ?? 0}
-                  </span>
-                </div>
-                <SpeedChart points={history} />
-              </div>
-
-              <div className="card">
-                <div className="section-head">
-                  <div className="section-title">
-                    <Smartphone size={15} color="#06b6d4" /> 局域网已接入设备 (Shadowrocket)
-                  </div>
-                  <button className="btn" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={() => setShowQr(true)}>
-                    扫码添加
-                  </button>
-                </div>
-                {dash && dash.lan_devices.length > 0 ? (
-                  <table className="data-table mono">
-                    <thead>
-                      <tr>
-                        <th>手机 IP</th>
-                        <th>请求数</th>
-                        <th>已加速流量</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dash.lan_devices.map((d) => (
-                        <tr key={d.ip}>
-                          <td>{d.ip}</td>
-                          <td>{d.connections}</td>
-                          <td>{formatBytes(d.bytes_transferred)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                ) : (
-                  <div style={{ color: "var(--text-muted)", fontSize: 12.5, padding: "28px 6px", textAlign: "center" }}>
-                    暂无外部局域网手机连接。
-                    <br />
-                    点击右上角「Shadowrocket 手机扫码」即可接入办公室 iPhone。
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Active Heterogeneous Carrier Pool */}
-            <div className="card">
-              <div className="section-head">
-                <div className="section-title">
-                  <Cpu size={15} color="#06b6d4" /> 底层异构物理通道池 (CarrierPool 实时状态)
-                </div>
-                <span className="badge">
-                  {tele?.carriers.length ?? 0} 条活跃通道
-                </span>
-              </div>
-              {tele && tele.carriers.length > 0 ? (
-                <table className="data-table mono">
-                  <thead>
-                    <tr>
-                      <th>通道标识</th>
-                      <th>引擎类型</th>
-                      <th>状态</th>
-                      <th>RTT / 抖动</th>
-                      <th>丢包</th>
-                      <th>实时交付速率</th>
-                      <th>已传输 (TX / RX)</th>
-                      <th>存活</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tele.carriers.map((c) => (
-                      <tr key={c.id}>
-                        <td>{c.label}</td>
-                        <td>
-                          <span className={`badge ${c.kind === "turbo_udp" ? "emerald" : "cyan"}`}>
-                            {c.kind === "turbo_udp" ? "TurboUDP (QUIC)" : "StealthTCP (TLS1.3)"}
-                          </span>
-                        </td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              c.health === "active"
-                                ? "emerald"
-                                : c.health === "throttled" || c.health === "dead"
-                                  ? "danger"
-                                  : "amber"
-                            }`}
-                          >
-                            {c.health}
-                          </span>
-                        </td>
-                        <td>
-                          {c.srtt_ms.toFixed(0)}ms ±{c.jitter_ms.toFixed(0)}ms
-                        </td>
-                        <td>{(c.loss_rate * 100).toFixed(1)}%</td>
-                        <td>{formatRate(c.goodput_bps)}</td>
-                        <td>
-                          {formatBytes(c.tx_bytes)} / {formatBytes(c.rx_bytes)}
-                        </td>
-                        <td>{c.age_secs}s</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div style={{ color: "var(--text-muted)", textAlign: "center", padding: "18px 0" }}>
-                  连接启动后，这里将实时展示每一条 TurboUDP 跳跃通道和 StealthTCP 并发条带的延迟、丢包与健康度。
-                </div>
-              )}
             </div>
           </>
         )}
 
+        {/* PAGE 2: NODES (+ collapsible Multi-Port Inbound) */}
         {tab === "nodes" && (
           <>
             <div className="page-header">
               <div>
-                <div className="page-title">国家线路订阅与全协议节点管理</div>
-                <div className="page-desc">
-                  支持一键导入 CathaysiaPanel 国家团队订阅（隐藏敏感信息防泄露）、cyl:// / loca:// 以及现有 3x-ui 的 vless:// 与 hysteria2:// 节点
-                </div>
+                <div className="page-title">节点管理</div>
+                <div className="page-desc">管理订阅线路、自建节点与兼容节点</div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="btn" disabled={syncingSubs} onClick={handleRefreshSubs}>
-                  <RefreshCw size={15} /> {syncingSubs ? "同步中..." : "同步团队订阅"}
+                  <RefreshCw size={14} /> {syncingSubs ? "同步中" : "同步订阅"}
                 </button>
-                <button className="btn btn-cyan" onClick={handlePasteClipboard}>
-                  <ClipboardPaste size={15} /> 剪贴板智能导入
+                <button className="btn" onClick={handlePasteClipboard}>
+                  <ClipboardPaste size={14} /> 剪贴板导入
                 </button>
                 <button className="btn btn-primary" onClick={() => setEditingNode(null)}>
-                  <Plus size={15} /> 手动新建
+                  <Plus size={14} /> 添加节点
                 </button>
               </div>
             </div>
 
-            <div className="card" style={{ display: "flex", gap: 10 }}>
+            <div className="card" style={{ display: "flex", gap: 8, padding: "12px 14px" }}>
               <input
                 className="input mono"
-                placeholder="粘贴 CathaysiaPanel 国家订阅 URL (http://.../sub/...) 或 cyl:// / loca:// / vless:// / hysteria2:// 链接"
+                placeholder="粘贴订阅地址或 cyl:// / loca:// / vless:// / hysteria2:// 链接"
                 value={uriInput}
                 onChange={(e) => setUriInput(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleImportUri()}
               />
-              <button className="btn btn-primary" onClick={() => handleImportUri()}>
-                智能导入
+              <button className="btn btn-primary" style={{ whiteSpace: "nowrap" }} onClick={() => handleImportUri()}>
+                导入
               </button>
             </div>
 
-            {/* Section 1: MCN Country Team Subscriptions (Masked!) */}
             {(settings?.subscriptions?.length ?? 0) > 0 && (
               <>
-                <div style={{ fontWeight: 700, fontSize: 14, color: "var(--accent-cyan)" }}>
-                  🌍 MCN 国家专线订阅（自动含 CYL-Proto 主通道 + VLESS/Hy2 热备 · 隐藏原始 IP 与住宅密码）
-                </div>
+                <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text-muted)" }}>订阅线路</div>
                 <div className="nodes-grid">
                   {settings!.subscriptions.map((sub) => {
                     const selected = sub.id === activeTargetId;
                     const used = sub.used_up_bytes + sub.used_down_bytes;
+                    const probe = probes[sub.id];
                     return (
                       <div key={sub.id} className={`node-card ${selected ? "selected" : ""}`}>
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                          <div style={{ fontWeight: 700, fontSize: 16 }}>
+                          <div style={{ fontWeight: 700, fontSize: 14.5 }}>
                             {sub.flag} {sub.name}
                           </div>
                           <span
@@ -996,52 +774,55 @@ export const App: React.FC = () => {
                                 : "danger"
                             }`}
                           >
-                            {sub.status === "active"
-                              ? selected
-                                ? "当前线路"
-                                : "正常"
-                              : sub.status_message}
+                            {sub.status === "active" ? (selected ? "当前" : "可用") : sub.status_message}
                           </span>
                         </div>
                         <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          出口模式: {sub.outbound_mode} · 掩码通道: {sub.masked_endpoint}
+                          {sub.outbound_mode} · {sub.masked_endpoint}
                           <br />
-                          到期:{" "}
                           {sub.remaining_days !== null
                             ? sub.remaining_days >= 0
                               ? `剩余 ${sub.remaining_days} 天`
-                              : "已到期"
-                            : "永不过期"}
-                          {" · "}流量: {formatBytes(used)}
-                          {sub.quota_bytes > 0 ? ` / ${formatBytes(sub.quota_bytes)}` : " (不限)"}
-                          <br />
-                          故障热备: CYL-Proto v1.3
-                          {sub.vless_uri ? " + VLESS-XHTTP" : ""}
-                          {sub.hy2_uri ? " + Hysteria2" : ""}
+                              : "已过期"
+                            : "长期有效"}
+                          {" · 已用 "}
+                          {formatBytes(used)}
+                          {sub.quota_bytes > 0 ? ` / ${formatBytes(sub.quota_bytes)}` : ""}
                         </div>
-                        <div style={{ display: "flex", gap: 8, marginTop: "auto", paddingTop: 4 }}>
+                        {probe && (
+                          <div className="hero-badges">
+                            <span className={`badge ${probe.ok ? "emerald" : "danger"} mono`}>
+                              TCP {probe.tcp_rtt_ms !== null ? `${probe.tcp_rtt_ms}ms` : "失败"}
+                            </span>
+                            <span className={`badge ${probe.udp_rtt_ms !== null ? "cyan" : "amber"} mono`}>
+                              UDP {probe.udp_rtt_ms !== null ? `${probe.udp_rtt_ms}ms` : "受限"}
+                            </span>
+                            {probe.exit_ip && <span className="badge mono">{probe.exit_ip}</span>}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
                           <button
                             className={`btn ${selected ? "btn-primary" : ""}`}
-                            style={{ flex: 1, padding: "7px 10px" }}
+                            style={{ flex: 1, padding: "6px 10px" }}
                             onClick={() => updateSettings({ active_node_id: sub.id })}
                           >
-                            {selected ? "已选中" : "切换此国家"}
+                            {selected ? "已选中" : "使用"}
                           </button>
                           <button
                             className="btn"
-                            style={{ padding: "7px 10px" }}
+                            style={{ padding: "6px 10px" }}
                             disabled={probingId === sub.id}
                             onClick={() => handleProbe(sub.id)}
                           >
-                            <RefreshCw size={13} /> 测速/查出口
+                            <RefreshCw size={13} /> 测速
                           </button>
                           <button
                             className="btn btn-danger"
-                            style={{ padding: "7px 9px" }}
+                            style={{ padding: "6px 9px" }}
                             onClick={async () => {
                               await invoke("delete_subscription", { id: sub.id });
                               await refreshAll();
-                              notify("已移除国家订阅");
+                              notify("已删除订阅");
                             }}
                           >
                             <Trash2 size={13} />
@@ -1054,11 +835,97 @@ export const App: React.FC = () => {
               </>
             )}
 
-            {/* Section 2: Legacy 3x-ui VLESS / Hysteria2 Nodes */}
+            {(settings?.nodes?.length ?? 0) > 0 && (
+              <>
+                <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text-muted)" }}>自建节点</div>
+                <div className="nodes-grid">
+                  {settings!.nodes.map((node) => {
+                    const selected = node.id === activeTargetId;
+                    const probe = probes[node.id];
+                    return (
+                      <div key={node.id} className={`node-card ${selected ? "selected" : ""}`}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <div style={{ fontWeight: 700, fontSize: 14.5 }}>{node.name}</div>
+                          <span className={`badge ${selected ? "emerald" : ""}`}>
+                            {selected ? "当前" : node.region_tag ?? "CYL"}
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                          {node.server_host} · TCP:{node.tcp_port} / UDP:{node.udp_port}
+                          <br />
+                          {node.camouflage.type === "own_cert"
+                            ? `TLS 证书 (${node.camouflage.domain})`
+                            : `伪装 (${node.camouflage.decoy_host})`}
+                          {node.tuning.udp_obfs !== false ? " · UDP 混淆" : ""}
+                        </div>
+                        {probe && (
+                          <div className="hero-badges">
+                            <span className={`badge ${probe.ok ? "emerald" : "danger"} mono`}>
+                              TCP {probe.tcp_rtt_ms !== null ? `${probe.tcp_rtt_ms}ms` : "失败"}
+                            </span>
+                            <span className={`badge ${probe.udp_rtt_ms !== null ? "cyan" : "amber"} mono`}>
+                              UDP {probe.udp_rtt_ms !== null ? `${probe.udp_rtt_ms}ms` : "受限"}
+                            </span>
+                            {probe.exit_ip && <span className="badge mono">{probe.exit_ip}</span>}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
+                          <button
+                            className={`btn ${selected ? "btn-primary" : ""}`}
+                            style={{ flex: 1, padding: "6px 10px" }}
+                            onClick={() => updateSettings({ active_node_id: node.id })}
+                          >
+                            {selected ? "已选中" : "使用"}
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: "6px 9px" }}
+                            disabled={probingId === node.id}
+                            onClick={() => handleProbe(node.id)}
+                          >
+                            <RefreshCw size={13} />
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: "6px 9px" }}
+                            title="复制节点链接"
+                            onClick={async () => {
+                              const uri = await invoke<string>("export_uri", { nodeId: node.id });
+                              await copyText(uri, "节点链接");
+                            }}
+                          >
+                            <Copy size={13} />
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: "6px 9px" }}
+                            onClick={() => setEditingNode(node)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: "6px 9px" }}
+                            onClick={async () => {
+                              await invoke("delete_node", { nodeId: node.id });
+                              await refreshAll();
+                              notify("已删除节点");
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
             {(settings?.legacy_nodes?.length ?? 0) > 0 && (
               <>
-                <div style={{ fontWeight: 700, fontSize: 14, color: "var(--accent-amber)", marginTop: 8 }}>
-                  🛡️ 兼容 3x-ui / 第三方节点 (VLESS / Hysteria2 · 侧车状态: Xray {dash?.sidecar_xray_ready ? "✅" : "未放置"} / Hy2 {dash?.sidecar_hy2_ready ? "✅" : "未放置"})
+                <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text-muted)" }}>
+                  兼容节点（VLESS / Hysteria2）
                 </div>
                 <div className="nodes-grid">
                   {settings!.legacy_nodes.map((leg) => {
@@ -1066,27 +933,27 @@ export const App: React.FC = () => {
                     return (
                       <div key={leg.id} className={`node-card ${selected ? "selected" : ""}`}>
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                          <div style={{ fontWeight: 700, fontSize: 15 }}>{leg.name}</div>
+                          <div style={{ fontWeight: 700, fontSize: 14.5 }}>{leg.name}</div>
                           <span className="badge amber">{leg.protocol.toUpperCase()}</span>
                         </div>
                         <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          服务器: {leg.server_display}
+                          {leg.server_display}
                         </div>
-                        <div style={{ display: "flex", gap: 8, marginTop: "auto", paddingTop: 4 }}>
+                        <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
                           <button
                             className={`btn ${selected ? "btn-primary" : ""}`}
-                            style={{ flex: 1, padding: "7px 10px" }}
+                            style={{ flex: 1, padding: "6px 10px" }}
                             onClick={() => updateSettings({ active_node_id: leg.id })}
                           >
-                            {selected ? "已选中" : "设为当前"}
+                            {selected ? "已选中" : "使用"}
                           </button>
                           <button
                             className="btn btn-danger"
-                            style={{ padding: "7px 9px" }}
+                            style={{ padding: "6px 9px" }}
                             onClick={async () => {
                               await invoke("delete_legacy_node", { id: leg.id });
                               await refreshAll();
-                              notify("已删除兼容节点");
+                              notify("已删除节点");
                             }}
                           >
                             <Trash2 size={13} />
@@ -1099,222 +966,137 @@ export const App: React.FC = () => {
               </>
             )}
 
-            <div style={{ fontWeight: 700, fontSize: 14, marginTop: 8 }}>
-              ⚡ 直连自建 CYL-Proto 节点 (`cyl://` / `loca://`)
-            </div>
-            <div className="nodes-grid">
-              {settings?.nodes.map((node) => {
-                const selected = node.id === activeNode?.id;
-                const probe = probes[node.id];
-                return (
-                  <div key={node.id} className={`node-card ${selected ? "selected" : ""}`}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>{node.name}</div>
-                      <span className={`badge ${selected ? "emerald" : ""}`}>
-                        {selected ? "当前选中" : node.region_tag ?? "VPS"}
-                      </span>
-                    </div>
-
-                    <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      {node.server_host} · TCP:{node.tcp_port} / UDP:{node.udp_port}
-                      <br />
-                      伪装: {node.camouflage.type === "own_cert"
-                        ? `Cloudflare/ACME (${node.camouflage.domain})`
-                        : `免域名借壳 (${node.camouflage.decoy_host})`}
-                      <br />
-                      条带: {node.tuning.tcp_stripe_count} 路 TLS · 跳端口:{" "}
-                      {node.tuning.udp_hop_range
-                        ? `${node.tuning.udp_hop_range[0]}-${node.tuning.udp_hop_range[1]}`
-                        : "关闭"}
-                    </div>
-
-                    {probe && (
-                      <div className="hero-badges">
-                        <span className={`badge ${probe.ok ? "emerald" : "danger"} mono`}>
-                          TCP: {probe.tcp_rtt_ms !== null ? `${probe.tcp_rtt_ms}ms` : "失败"}
-                        </span>
-                        <span className={`badge ${probe.udp_rtt_ms !== null ? "cyan" : "amber"} mono`}>
-                          UDP: {probe.udp_rtt_ms !== null ? `${probe.udp_rtt_ms}ms` : "受限"}
-                        </span>
-                        {probe.exit_ip && (
-                          <span className="badge mono">出口IP: {probe.exit_ip}</span>
-                        )}
-                      </div>
-                    )}
-
-                    <div style={{ display: "flex", gap: 8, marginTop: "auto", paddingTop: 4 }}>
-                      <button
-                        className={`btn ${selected ? "btn-primary" : ""}`}
-                        style={{ flex: 1, padding: "7px 10px" }}
-                        onClick={() => updateSettings({ active_node_id: node.id })}
-                      >
-                        {selected ? "已选中" : "设为当前"}
-                      </button>
-                      <button
-                        className="btn"
-                        style={{ padding: "7px 10px" }}
-                        disabled={probingId === node.id}
-                        onClick={() => handleProbe(node.id)}
-                      >
-                        <RefreshCw size={13} /> {probingId === node.id ? "测速中" : "测速/查IP"}
-                      </button>
-                      <button
-                        className="btn"
-                        style={{ padding: "7px 9px" }}
-                        title="复制 loca:// 分享链接"
-                        onClick={async () => {
-                          const uri = await invoke<string>("export_uri", { nodeId: node.id });
-                          await copyText(uri, "loca:// 节点链接");
-                        }}
-                      >
-                        <Copy size={13} />
-                      </button>
-                      <button
-                        className="btn"
-                        style={{ padding: "7px 9px" }}
-                        onClick={() => setEditingNode(node)}
-                      >
-                        编辑
-                      </button>
-                      <button
-                        className="btn btn-danger"
-                        style={{ padding: "7px 9px" }}
-                        onClick={async () => {
-                          await invoke("delete_node", { nodeId: node.id });
-                          await refreshAll();
-                          notify("已删除节点");
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {(!settings ||
-                (settings.nodes.length === 0 &&
-                  (settings.subscriptions?.length ?? 0) === 0 &&
-                  (settings.legacy_nodes?.length ?? 0) === 0)) && (
-                <div className="card" style={{ gridColumn: "1 / -1", textAlign: "center", padding: 36, color: "var(--text-muted)" }}>
-                  暂无国家线路或节点。请直接粘贴管理员从 CathaysiaPanel 导出的国家订阅链接，或粘贴 cyl:// / loca:// / vless:// / hysteria2:// 链接。
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        {tab === "multiport" && settings && (
-          <>
-            <div className="page-header">
-              <div>
-                <div className="page-title">多国多端口并发采集模式（高配采集机专用）</div>
-                <div className="page-desc">
-                  单台电脑可同时开启多个独立本地端口（如 :20001 沙特 / :20002 迪拜 / :20003 摩洛哥），爬虫按端口直连对应国家住宅 IP，绝不串号
-                </div>
+            {totalNodesCount === 0 && (
+              <div className="card" style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
+                暂无节点，请在上方粘贴订阅链接或点击「添加节点」。
               </div>
-            </div>
+            )}
 
-            <div className="card" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-              <select
-                className="input"
-                style={{ width: 220 }}
-                value={newMpTarget}
-                onChange={(e) => setNewMpTarget(e.target.value)}
-              >
-                <option value="">选择国家线路 / 节点...</option>
-                {(settings.subscriptions ?? []).map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.flag} {s.name} ({s.country_code})
-                  </option>
-                ))}
-                {(settings.nodes ?? []).map((n) => (
-                  <option key={n.id} value={n.id}>
-                    ⚡ {n.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="input mono"
-                type="number"
-                style={{ width: 130 }}
-                value={newMpPort}
-                onChange={(e) => setNewMpPort(Number(e.target.value) || 20001)}
-                placeholder="本地端口"
-              />
-              <button
-                className={`toggle-chip ${newMpLan ? "on" : ""}`}
-                onClick={() => setNewMpLan(!newMpLan)}
-              >
-                <Wifi size={14} /> 允许局域网接入 {newMpLan ? "开" : "关"}
-              </button>
-              <button className="btn btn-primary" onClick={handleAddMultiPort}>
-                <Plus size={15} /> 添加国家端口映射
-              </button>
-            </div>
-
-            <div className="nodes-grid">
-              {(dash?.multi_ports ?? []).map((mp) => (
-                <div key={mp.id} className={`node-card ${mp.running ? "selected" : ""}`}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <div style={{ fontWeight: 700, fontSize: 16 }}>
-                      {mp.flag} {mp.label}
-                    </div>
-                    <span className={`badge ${mp.running ? "emerald" : ""}`}>
-                      {mp.running ? mp.active_engine : "已停止"}
+            {/* Collapsible Multi-Port Inbound Section (moved out of top-level navigation) */}
+            {settings && (
+              <div className="card">
+                <button
+                  className="disclosure-head"
+                  onClick={() => setShowMultiPort(!showMultiPort)}
+                >
+                  <span className="section-title" style={{ margin: 0 }}>
+                    {showMultiPort ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                    多端口入站映射
+                    <span className="badge mono">
+                      {dash?.multi_ports?.filter((m) => m.running).length ?? 0} 运行中
                     </span>
+                  </span>
+                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    为不同节点绑定独立本地端口
+                  </span>
+                </button>
+
+                {showMultiPort && (
+                  <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <select
+                        className="select"
+                        style={{ width: 210 }}
+                        value={newMpTarget}
+                        onChange={(e) => setNewMpTarget(e.target.value)}
+                      >
+                        <option value="">选择绑定节点...</option>
+                        {(settings.subscriptions ?? []).map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.flag} {s.name}
+                          </option>
+                        ))}
+                        {(settings.nodes ?? []).map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        className="input mono"
+                        type="number"
+                        style={{ width: 115 }}
+                        value={newMpPort}
+                        onChange={(e) => setNewMpPort(Number(e.target.value) || 20001)}
+                        placeholder="本地端口"
+                      />
+                      <button
+                        className={`toggle-chip ${newMpLan ? "on" : ""}`}
+                        onClick={() => setNewMpLan(!newMpLan)}
+                      >
+                        <Wifi size={13} /> 局域网 {newMpLan ? "开" : "关"}
+                      </button>
+                      <button className="btn btn-primary" onClick={handleAddMultiPort}>
+                        <Plus size={14} /> 添加映射
+                      </button>
+                    </div>
+
+                    {(dash?.multi_ports?.length ?? 0) > 0 && (
+                      <table className="data-table mono">
+                        <thead>
+                          <tr>
+                            <th>节点</th>
+                            <th>本地地址</th>
+                            <th>速率</th>
+                            <th>状态</th>
+                            <th style={{ textAlign: "right" }}>操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(dash?.multi_ports ?? []).map((mp) => (
+                            <tr key={mp.id}>
+                              <td>{mp.flag} {mp.label}</td>
+                              <td>127.0.0.1:{mp.local_port}</td>
+                              <td>↓ {formatRate(mp.rx_bps)}</td>
+                              <td>
+                                <span className={`badge ${mp.running ? "emerald" : ""}`}>
+                                  {mp.running ? "运行中" : "已停止"}
+                                </span>
+                              </td>
+                              <td style={{ textAlign: "right" }}>
+                                <div style={{ display: "inline-flex", gap: 6 }}>
+                                  <button
+                                    className={`btn ${mp.running ? "btn-danger" : "btn-primary"}`}
+                                    style={{ padding: "4px 9px", fontSize: 12 }}
+                                    onClick={() => handleToggleMultiPort(mp.id, !mp.running)}
+                                  >
+                                    {mp.running ? "停止" : "启动"}
+                                  </button>
+                                  <button
+                                    className="btn"
+                                    style={{ padding: "4px 8px" }}
+                                    onClick={() => copyText(`socks5://127.0.0.1:${mp.local_port}`, "端口地址")}
+                                  >
+                                    <Copy size={12} />
+                                  </button>
+                                  <button
+                                    className="btn btn-danger"
+                                    style={{ padding: "4px 8px" }}
+                                    onClick={() => handleDeleteMultiPort(mp.id)}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
                   </div>
-                  <div className="mono" style={{ fontSize: 12.5, color: "var(--accent-cyan)" }}>
-                    socks5://127.0.0.1:{mp.local_port} · http://127.0.0.1:{mp.local_port}
-                  </div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    ↓ {formatRate(mp.rx_bps)} · ↑ {formatRate(mp.tx_bps)} · 活跃流 {mp.active_streams}
-                    {mp.reject_reason ? ` · ⚠️ ${mp.reject_reason}` : ""}
-                  </div>
-                  <div style={{ display: "flex", gap: 8, marginTop: "auto", paddingTop: 4 }}>
-                    <button
-                      className={`btn ${mp.running ? "btn-danger" : "btn-primary"}`}
-                      style={{ flex: 1, padding: "7px 10px" }}
-                      onClick={() => handleToggleMultiPort(mp.id, !mp.running)}
-                    >
-                      {mp.running ? "停止端口" : "启动并发通道"}
-                    </button>
-                    <button
-                      className="btn"
-                      style={{ padding: "7px 9px" }}
-                      onClick={() =>
-                        copyText(`socks5://127.0.0.1:${mp.local_port}`, "爬虫 SOCKS5 地址")
-                      }
-                    >
-                      <Copy size={13} />
-                    </button>
-                    <button
-                      className="btn btn-danger"
-                      style={{ padding: "7px 9px" }}
-                      onClick={() => handleDeleteMultiPort(mp.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {(dash?.multi_ports?.length ?? 0) === 0 && (
-                <div className="card" style={{ gridColumn: "1 / -1", textAlign: "center", padding: 36, color: "var(--text-muted)" }}>
-                  尚未配置多国并发端口。先在「国家线路与节点」导入沙特、迪拜、摩洛哥等国家订阅，再在此绑定 :20001 / :20002 / :20003 即可让爬虫脚本并发跑多国。
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </>
         )}
 
+        {/* PAGE 3: ROUTING */}
         {tab === "routing" && settings && (
           <>
             <div className="page-header">
               <div>
-                <div className="page-title">智能分流与远程防污染 DNS</div>
-                <div className="page-desc">
-                  所有代理域名默认由海外 VPS（或链式住宅出口）远程解析 DNS，彻底避免 TikTok App 黑屏与锁区
-                </div>
+                <div className="page-title">分流规则</div>
+                <div className="page-desc">代理域名由远端节点解析 DNS，修改即时生效</div>
               </div>
               <button
                 className="btn btn-primary"
@@ -1334,24 +1116,24 @@ export const App: React.FC = () => {
                   })
                 }
               >
-                保存分流规则
+                保存规则
               </button>
             </div>
 
             <div className="card">
               <div className="section-head">
-                <div className="section-title">V2rayN 风格自动分流预设（修改即热生效，无需重连）</div>
-                <span className="badge emerald mono">
-                  内置中国大陆 GeoIP: {dash?.cn_cidr_count ?? 7456} 段 CIDR · 直连 {dash?.direct_hits ?? 0} / 代理 {dash?.proxy_hits ?? 0}
+                <div className="section-title">分流模式</div>
+                <span className="badge mono">
+                  大陆 GeoIP {dash?.cn_cidr_count ?? 7456} 段 · 直连 {dash?.direct_hits ?? 0} / 代理 {dash?.proxy_hits ?? 0}
                 </span>
               </div>
               <div className="toggle-bar">
                 {(
                   [
-                    ["bypass_cn", "绕过大陆 (推荐 · 局域网 + 中国 GeoIP/GeoSite 直连，TikTok/海外代理)"],
-                    ["global", "全局代理 (仅局域网与 VPS 本身直连)"],
-                    ["tik_tok_only", "仅 TikTok / 自定义代理规则 (其余默认直连)"],
-                    ["direct", "全部直连 (临时暂停代理放行全部流量)"],
+                    ["bypass_cn", "绕过大陆（国内直连，海外代理）"],
+                    ["global", "全局代理"],
+                    ["tik_tok_only", "规则代理（仅命中规则走代理）"],
+                    ["direct", "全部直连"],
                   ] as [RoutingPreset, string][]
                 ).map(([val, label]) => (
                   <button
@@ -1365,18 +1147,17 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {/* Live Routing Rule Tester */}
             <div className="card">
               <div className="section-head">
                 <div className="section-title">
-                  <Search size={15} color="#06b6d4" /> 分流命中实时测试器
+                  <Search size={14} color="var(--accent-cyan)" /> 规则测试
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
-                  {["www.baidu.com", "webcast.tiktok.com", "183.2.172.185", "1.1.1.1", "www.youtube.com"].map((sample) => (
+                  {["www.baidu.com", "www.google.com", "1.1.1.1"].map((sample) => (
                     <button
                       key={sample}
                       className="btn"
-                      style={{ padding: "3px 8px", fontSize: 11 }}
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
                       onClick={() => runRouteTest(sample)}
                     >
                       {sample}
@@ -1384,32 +1165,32 @@ export const App: React.FC = () => {
                   ))}
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 10 }}>
+              <div style={{ display: "flex", gap: 8 }}>
                 <input
                   className="input mono"
                   value={routeTestInput}
                   onChange={(e) => setRouteTestInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && runRouteTest()}
-                  placeholder="输入任意域名或 IPv4 测试命中结果，如 www.taobao.com / 114.114.114.114 / tiktok.com"
+                  placeholder="输入域名或 IPv4 地址"
                 />
-                <button className="btn btn-cyan" onClick={() => runRouteTest()}>
-                  测试分流
+                <button className="btn btn-cyan" style={{ whiteSpace: "nowrap" }} onClick={() => runRouteTest()}>
+                  测试
                 </button>
               </div>
               {routeTestRes && (
-                <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
                   <span className={`badge ${routeTestRes.action === "direct" ? "emerald" : "cyan"}`}>
-                    {routeTestRes.action === "direct" ? "直连 (DIRECT)" : "走代理 (PROXY)"}
+                    {routeTestRes.action === "direct" ? "直连" : "代理"}
                   </span>
-                  <span className="mono" style={{ fontWeight: 700 }}>{routeTestRes.input}</span>
-                  <span style={{ color: "var(--text-muted)", fontSize: 12.5 }}>→ {routeTestRes.reason}</span>
+                  <span className="mono" style={{ fontWeight: 600 }}>{routeTestRes.input}</span>
+                  <span style={{ color: "var(--text-muted)" }}>{routeTestRes.reason}</span>
                 </div>
               )}
             </div>
 
             <div className="form-grid">
               <div className="card field">
-                <label>自定义强制代理规则（每行一条：支持 tiktok.com / domain: / full: / keyword: / cidr:）</label>
+                <label>自定义代理规则（每行一条，支持 domain: / full: / keyword: / cidr:）</label>
                 <textarea
                   className="textarea mono"
                   value={proxyDomainsText}
@@ -1417,7 +1198,7 @@ export const App: React.FC = () => {
                 />
               </div>
               <div className="card field">
-                <label>自定义强制直连规则（每行一条：支持 baidu.com / domain: / full: / keyword: / cidr:）</label>
+                <label>自定义直连规则（每行一条，支持 domain: / full: / keyword: / cidr:）</label>
                 <textarea
                   className="textarea mono"
                   value={directDomainsText}
@@ -1428,148 +1209,62 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {tab === "diagnostics" && settings && (
+        {/* PAGE 4: SETTINGS (+ collapsible Advanced Diagnostics) */}
+        {tab === "settings" && settings && (
           <>
             <div className="page-header">
               <div>
-                <div className="page-title">晚高峰协议预设与实时诊断日志</div>
-                <div className="page-desc">
-                  可按当前运营商晚高峰 QoS 状况实时热切传输策略（切换瞬间不断连、出口 IP 不变）
-                </div>
+                <div className="page-title">设置</div>
+                <div className="page-desc">传输模式、端口、托盘行为与更新</div>
               </div>
             </div>
 
-            <div className="preset-grid">
-              {(
-                [
-                  [
-                    "tiktok_live_priority",
-                    "TikTok Live 采集与多机刷播优先 (推荐)",
-                    "双引擎自适应 + P0 API/WebSocket 绝对插队优先 + 20% 封顶滑窗 FEC + 4 路 TLS 条带热备",
-                  ],
-                  [
-                    "auto_adaptive",
-                    "晚高峰均衡极速",
-                    "TurboUDP 主通道硬扛 163 丢包，遇移动/省网 UDP 限速 <200ms 无感切至多路 TLS 条带",
-                  ],
-                  [
-                    "multi_tcp_stealth",
-                    "纯多路 TCP 隐匿模式 (免疫 UDP QoS)",
-                    "完全关闭 UDP，单流拆包并发跑 6 条轮换 TLS 1.3 连接，突破单会话令牌桶与最严省网 UDP 封锁",
-                  ],
-                  [
-                    "udp_turbo",
-                    "极致低延迟 TurboUDP 模式",
-                    "纯 QUIC 数据报 + 延迟有界混合 Brutal 控速 + 主动小包 FEC + 丢包触发端口跳跃",
-                  ],
-                ] as [EngineMode, string, string][]
-              ).map(([mode, title, desc]) => (
-                <button
-                  key={mode}
-                  className={`preset-card ${settings.engine_mode === mode ? "active" : ""}`}
-                  onClick={() => applyEngineMode(mode, title)}
-                >
-                  <div style={{ fontWeight: 700, marginBottom: 4 }}>{title}</div>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{desc}</div>
-                </button>
-              ))}
-            </div>
-
+            {/* Transport Mode */}
             <div className="card">
-              <div className="section-head">
-                <div className="section-title">
-                  <Sparkles size={15} color="#34d399" /> 版本控制与自动更新（类 v2rayN · 后台静默下载）
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  {upd?.phase === "ready_to_install" && (
-                    <button
-                      className="btn btn-primary"
-                      disabled={installingUpdate}
-                      onClick={() => void handleInstallReadyUpdate()}
-                    >
-                      <Download size={14} /> 立即安装 v{upd.latest_version}
-                    </button>
-                  )}
+              <div className="section-title" style={{ marginBottom: 10 }}>传输模式</div>
+              <div className="preset-grid">
+                {(
+                  [
+                    [
+                      "tik_tok_live_priority",
+                      "自适应优先（推荐）",
+                      "双通道动态调度，优先保障交互与首包响应，遇丢包自动切换",
+                    ],
+                    [
+                      "auto_adaptive",
+                      "双通道均衡",
+                      "UDP 主通道与多路 TCP 协同传输，波动时自动回退",
+                    ],
+                    [
+                      "multi_tcp_stealth",
+                      "仅多路 TCP",
+                      "停用 UDP，采用多条并发 TLS 连接，适用限制 UDP 的网络",
+                    ],
+                    [
+                      "udp_turbo",
+                      "仅 UDP",
+                      "纯 UDP 通道，适用低抖动直连环境",
+                    ],
+                  ] as [EngineMode, string, string][]
+                ).map(([mode, title, desc]) => (
                   <button
-                    className="btn btn-cyan"
-                    disabled={checkingUpdate || upd?.phase === "downloading"}
-                    onClick={() => void handleCheckUpdate()}
+                    key={mode}
+                    className={`preset-card ${settings.engine_mode === mode ? "active" : ""}`}
+                    onClick={() => applyEngineMode(mode, title)}
                   >
-                    <RefreshCw size={14} />
-                    {checkingUpdate
-                      ? "检测中..."
-                      : upd?.phase === "downloading"
-                        ? "后台静默下载中..."
-                        : "立即检查更新"}
+                    <div style={{ fontWeight: 600, marginBottom: 3 }}>{title}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{desc}</div>
                   </button>
-                </div>
+                ))}
               </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 12, fontSize: 12.5, color: "var(--text-muted)" }}>
-                <span>当前版本：<b className="mono" style={{ color: "var(--text-primary)" }}>v{upd?.current_version ?? "2.1.0"}</b></span>
-                <span>运行形态：<b>{upd?.install_kind === "nsis_installed" ? "Windows 安装版（静默覆盖升级）" : "绿色便携版（热替换升级）"}</b></span>
-                <span>更新源：<b className="mono">GitHub Releases (lutingliang09-cpu/cathaysialink)</b></span>
-                {upd?.latest_version && (
-                  <span>远端最新：<b className="mono" style={{ color: "#34d399" }}>v{upd.latest_version}</b></span>
-                )}
-              </div>
-              {upd?.phase === "downloading" && (
-                <div style={{ marginTop: 10 }}>
-                  <div style={{ fontSize: 12, color: "var(--accent-cyan)", marginBottom: 4 }}>
-                    正在经由代理后台静默下载 v{upd.latest_version} ({formatBytes(upd.downloaded_bytes)}
-                    {upd.total_bytes > 0 ? ` / ${formatBytes(upd.total_bytes)}` : ""})...
-                  </div>
-                  <div style={{ height: 6, borderRadius: 99, background: "rgba(148,163,184,0.18)", overflow: "hidden" }}>
-                    <div
-                      style={{
-                        width: `${upd.total_bytes > 0 ? Math.min(100, (upd.downloaded_bytes / upd.total_bytes) * 100) : 35}%`,
-                        height: "100%",
-                        background: "linear-gradient(90deg, #06b6d4, #10b981)",
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-              {upd?.error && (
-                <div style={{ marginTop: 8, fontSize: 12, color: "#f87171" }}>{upd.error}</div>
-              )}
-              {upd?.release_notes && (
-                <div
-                  style={{
-                    marginTop: 10,
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    background: "var(--bg-elevated)",
-                    fontSize: 12,
-                    color: "var(--text-muted)",
-                    whiteSpace: "pre-wrap",
-                    maxHeight: 110,
-                    overflowY: "auto",
-                  }}
-                >
-                  {upd.release_notes}
-                </div>
-              )}
             </div>
 
+            {/* Network & Tray */}
             <div className="card">
-              <div className="section-title" style={{ marginBottom: 12 }}>窗口与托盘行为（类 V2rayN 后台常驻 · 托盘瞬退）</div>
-              <div className="toggle-bar" style={{ marginBottom: 14 }}>
-                <button
-                  className={`toggle-chip ${settings.close_to_tray ? "on" : ""}`}
-                  onClick={() => updateSettings({ close_to_tray: !settings.close_to_tray })}
-                >
-                  <Minimize2 size={14} /> 点击关闭 (×) 最小化到托盘 {settings.close_to_tray ? "已开启" : "关闭"}
-                </button>
-                <button
-                  className={`toggle-chip ${settings.minimize_to_tray ? "on" : ""}`}
-                  onClick={() => updateSettings({ minimize_to_tray: !settings.minimize_to_tray })}
-                >
-                  <Minimize2 size={14} /> 点击最小化 (_) 隐藏到托盘 {settings.minimize_to_tray ? "已开启" : "关闭"}
-                </button>
-              </div>
-              <div className="form-grid">
+              <div className="section-title" style={{ marginBottom: 12 }}>常规</div>
+              <div className="form-grid" style={{ marginBottom: 12 }}>
                 <div className="field">
-                  <label>本地混合代理端口 (HTTP + SOCKS5)</label>
+                  <label>本地监听端口 (HTTP / SOCKS5)</label>
                   <input
                     className="input mono"
                     type="number"
@@ -1580,7 +1275,7 @@ export const App: React.FC = () => {
                   />
                 </div>
                 <div className="field">
-                  <label>局域网 Shadowrocket 接入地址</label>
+                  <label>局域网接入地址</label>
                   <input
                     className="input mono"
                     readOnly
@@ -1588,76 +1283,150 @@ export const App: React.FC = () => {
                   />
                 </div>
               </div>
+              <div className="toggle-bar">
+                <button
+                  className={`toggle-chip ${settings.close_to_tray ? "on" : ""}`}
+                  onClick={() => updateSettings({ close_to_tray: !settings.close_to_tray })}
+                >
+                  <Minimize2 size={13} /> 关闭窗口时隐藏到托盘
+                </button>
+                <button
+                  className={`toggle-chip ${settings.minimize_to_tray ? "on" : ""}`}
+                  onClick={() => updateSettings({ minimize_to_tray: !settings.minimize_to_tray })}
+                >
+                  <Minimize2 size={13} /> 最小化时隐藏到托盘
+                </button>
+              </div>
             </div>
 
+            {/* Version & Update */}
             <div className="card">
-              <div className="section-head">
+              <div className="section-head" style={{ marginBottom: upd?.phase === "downloading" || upd?.error ? 10 : 0 }}>
                 <div>
-                  <div className="section-title">
-                    <Terminal size={15} /> 实时引擎日志 ({dash?.recent_logs.length ?? 0} 条)
+                  <div className="section-title">版本更新</div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                    当前版本 <span className="mono">v{upd?.current_version ?? "2.1.0"}</span>
+                    {" · "}
+                    {upd?.install_kind === "nsis_installed" ? "安装版" : "便携版"}
+                    {upd?.latest_version && upd.latest_version !== upd.current_version
+                      ? ` · 最新 v${upd.latest_version}`
+                      : ""}
                   </div>
-                  {dash?.log_dir && (
-                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                      落盘目录：{dash.log_dir}
-                    </div>
-                  )}
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
+                  {upd?.phase === "ready_to_install" && (
+                    <button
+                      className="btn btn-primary"
+                      disabled={installingUpdate}
+                      onClick={() => void handleInstallReadyUpdate()}
+                    >
+                      <Download size={14} /> 安装 v{upd.latest_version}
+                    </button>
+                  )}
                   <button
                     className="btn"
-                    style={{ padding: "6px 10px", fontSize: 12 }}
-                    onClick={async () => {
-                      if (!isTauri()) return;
-                      try {
-                        await invoke<string>("open_log_dir");
-                      } catch (e) {
-                        notify(`打开日志目录失败: ${String(e)}`);
-                      }
-                    }}
+                    disabled={checkingUpdate || upd?.phase === "downloading"}
+                    onClick={() => void handleCheckUpdate()}
                   >
-                    <FolderOpen size={13} /> 打开日志目录
-                  </button>
-                  <button
-                    className="btn btn-cyan"
-                    style={{ padding: "6px 10px", fontSize: 12 }}
-                    onClick={async () => {
-                      if (!isTauri()) return;
-                      try {
-                        const out = await invoke<string>("export_diagnostic_bundle");
-                        notify(`诊断包已导出: ${out}`);
-                      } catch (e) {
-                        notify(`导出诊断包失败: ${String(e)}`);
-                      }
-                    }}
-                  >
-                    <FileDown size={13} /> 导出诊断包
+                    <RefreshCw size={14} />
+                    {checkingUpdate
+                      ? "检查中"
+                      : upd?.phase === "downloading"
+                        ? "下载中"
+                        : "检查更新"}
                   </button>
                 </div>
               </div>
-              <div className="log-box mono">
-                {(dash?.recent_logs ?? []).slice().reverse().map((l, idx) => (
-                  <div key={idx} className="log-line">
-                    <span style={{ color: "#64748b", flexShrink: 0 }}>
-                      {new Date(l.ts_ms).toLocaleTimeString()}
+              {upd?.phase === "downloading" && (
+                <div style={{ fontSize: 12, color: "var(--accent-cyan)" }}>
+                  正在下载 v{upd.latest_version} ({formatBytes(upd.downloaded_bytes)}
+                  {upd.total_bytes > 0 ? ` / ${formatBytes(upd.total_bytes)}` : ""})
+                </div>
+              )}
+              {upd?.error && (
+                <div style={{ fontSize: 12, color: "var(--accent-danger)" }}>{upd.error}</div>
+              )}
+            </div>
+
+            {/* Collapsible Advanced Diagnostics */}
+            <div className="card">
+              <button
+                className="disclosure-head"
+                onClick={() => setShowDiagnostics(!showDiagnostics)}
+              >
+                <span className="section-title" style={{ margin: 0 }}>
+                  {showDiagnostics ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                  <Terminal size={14} /> 高级日志与诊断
+                </span>
+                <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  {dash?.recent_logs.length ?? 0} 条记录
+                </span>
+              </button>
+
+              {showDiagnostics && (
+                <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {dash?.log_dir ?? ""}
                     </span>
-                    <span
-                      style={{
-                        color:
-                          l.level === "WARN"
-                            ? "#f59e0b"
-                            : l.level === "ERROR"
-                              ? "#ef4444"
-                              : "#10b981",
-                        width: 44,
-                        flexShrink: 0,
-                      }}
-                    >
-                      [{l.level}]
-                    </span>
-                    <span style={{ color: "#e2e8f0", wordBreak: "break-all" }}>{l.message}</span>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="btn"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={async () => {
+                          if (!isTauri()) return;
+                          try {
+                            await invoke<string>("open_log_dir");
+                          } catch (e) {
+                            notify(`打开失败: ${String(e)}`);
+                          }
+                        }}
+                      >
+                        <FolderOpen size={13} /> 打开日志目录
+                      </button>
+                      <button
+                        className="btn btn-cyan"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={async () => {
+                          if (!isTauri()) return;
+                          try {
+                            const out = await invoke<string>("export_diagnostic_bundle");
+                            notify(`已导出: ${out}`);
+                          } catch (e) {
+                            notify(`导出失败: ${String(e)}`);
+                          }
+                        }}
+                      >
+                        <FileDown size={13} /> 导出诊断包
+                      </button>
+                    </div>
                   </div>
-                ))}
-              </div>
+                  <div className="log-box mono">
+                    {(dash?.recent_logs ?? []).slice().reverse().map((l, idx) => (
+                      <div key={idx} className="log-line">
+                        <span style={{ color: "#64748b", flexShrink: 0 }}>
+                          {new Date(l.ts_ms).toLocaleTimeString()}
+                        </span>
+                        <span
+                          style={{
+                            color:
+                              l.level === "WARN"
+                                ? "#f59e0b"
+                                : l.level === "ERROR"
+                                  ? "#ef4444"
+                                  : "#10b981",
+                            width: 44,
+                            flexShrink: 0,
+                          }}
+                        >
+                          [{l.level}]
+                        </span>
+                        <span style={{ color: "#e2e8f0", wordBreak: "break-all" }}>{l.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}
@@ -1668,6 +1437,8 @@ export const App: React.FC = () => {
           info={dash.shadowrocket_lan}
           lanEnabled={Boolean(settings?.lan_share && dash.running)}
           lanDevices={dash.lan_devices}
+          directVlessUri={activeSub?.vless_uri}
+          directHy2Uri={activeSub?.hy2_uri}
           onAllowFirewall={async () => {
             if (!isTauri()) return;
             try {
@@ -1675,7 +1446,7 @@ export const App: React.FC = () => {
               notify(msg);
               await refreshAll();
             } catch (e) {
-              notify(`防火墙放行失败: ${e}`);
+              notify(`防火墙设置失败: ${e}`);
             }
           }}
           onClose={() => setShowQr(false)}

@@ -8,10 +8,6 @@ interface Props {
   onInstallNow: () => Promise<void>;
 }
 
-/**
- * Non-dismissible Forced Update modal shown ONLY AFTER the new installer has been
- * silently downloaded & SHA-256 verified in the background (0-second wait to install!).
- */
 export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInstallNow }) => {
   const [countdown, setCountdown] = useState(15);
   const installRef = useRef(onInstallNow);
@@ -39,38 +35,35 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
   return (
     <div
       className="modal-backdrop"
-      style={{ zIndex: 9999, background: "rgba(5, 10, 22, 0.86)", backdropFilter: "blur(6px)" }}
+      style={{ zIndex: 9999, background: "rgba(5, 10, 22, 0.84)", backdropFilter: "blur(6px)" }}
     >
       <div
         className="modal-box"
         style={{
-          maxWidth: 480,
-          border: "1px solid rgba(245, 158, 11, 0.55)",
-          boxShadow: "0 28px 80px rgba(0, 0, 0, 0.65)",
+          maxWidth: 450,
+          border: "1px solid rgba(245, 158, 11, 0.45)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div
             style={{
-              width: 38,
-              height: 38,
-              borderRadius: 10,
-              background: "rgba(245, 158, 11, 0.16)",
+              width: 34,
+              height: 34,
+              borderRadius: 9,
+              background: "rgba(245, 158, 11, 0.14)",
               color: "#fbbf24",
               display: "grid",
               placeItems: "center",
               flexShrink: 0,
             }}
           >
-            <AlertTriangle size={20} />
+            <AlertTriangle size={18} />
           </div>
           <div>
-            <div style={{ fontWeight: 800, fontSize: 16 }}>
-              CathaysiaLink 强制安全 / 协议更新
-            </div>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>需要更新客户端</div>
             <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              当前版本 <span className="mono">v{status.current_version}</span> → 新版{" "}
-              <span className="mono" style={{ color: "#34d399", fontWeight: 700 }}>
+              当前 <span className="mono">v{status.current_version}</span> → 新版{" "}
+              <span className="mono" style={{ color: "var(--accent)", fontWeight: 700 }}>
                 v{targetVer}
               </span>
               {status.min_required_version && `（最低要求 v${status.min_required_version}）`}
@@ -79,24 +72,25 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
         </div>
 
         <div
-          className="badge green"
-          style={{ borderRadius: 10, padding: "8px 12px", display: "flex", alignItems: "center", gap: 8 }}
+          className="badge emerald"
+          style={{ borderRadius: 8, padding: "7px 10px", display: "flex", alignItems: "center", gap: 7 }}
         >
-          <ShieldCheck size={15} />
-          新版本安装包已在后台静默下载并通过 SHA-256 完整性校验，点击即可 0 秒进入自动安装并重启！
+          <ShieldCheck size={14} />
+          安装包已下载并通过 SHA-256 校验，可立即安装。
         </div>
 
         {status.release_notes && (
           <div
-            className="card"
             style={{
               padding: "10px 12px",
+              borderRadius: 8,
               background: "var(--bg-elevated)",
-              maxHeight: 160,
+              border: "1px solid var(--border)",
+              maxHeight: 150,
               overflowY: "auto",
               whiteSpace: "pre-wrap",
-              fontSize: 12.5,
-              lineHeight: 1.6,
+              fontSize: 12,
+              lineHeight: 1.55,
               color: "var(--text-muted)",
             }}
           >
@@ -106,7 +100,7 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
 
         <div
           style={{
-            height: 6,
+            height: 5,
             borderRadius: 99,
             background: "rgba(148,163,184,0.18)",
             overflow: "hidden",
@@ -116,7 +110,7 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
             style={{
               width: `${Math.max(0, Math.min(100, (countdown / 15) * 100))}%`,
               height: "100%",
-              background: "linear-gradient(90deg, #f59e0b, #10b981)",
+              background: "var(--accent)",
               transition: "width 0.9s linear",
             }}
           />
@@ -124,9 +118,7 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-            {installing
-              ? "正在退出并静默覆盖安装，完成后自动重新打开..."
-              : `程序将在 ${countdown} 秒后自动执行更新安装`}
+            {installing ? "正在安装更新并重启..." : `${countdown} 秒后自动安装`}
           </span>
           <button
             className="btn btn-primary"
@@ -134,7 +126,7 @@ export const ForcedUpdateModal: React.FC<Props> = ({ status, installing, onInsta
             onClick={() => void onInstallNow()}
           >
             {installing ? <RefreshCw size={14} /> : <Download size={14} />}
-            {installing ? "安装中..." : "立即安装并重启"}
+            {installing ? "安装中" : "立即安装"}
           </button>
         </div>
       </div>

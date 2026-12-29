@@ -145,7 +145,7 @@ impl ProxyBackend {
             primary: Some(session),
             fallback_socks_port: Arc::new(AtomicU16::new(0)),
             use_fallback: Arc::new(AtomicBool::new(false)),
-            active_label: Arc::new(Mutex::new("CYL-Proto v1.3 (主通道)".into())),
+            active_label: Arc::new(Mutex::new("CYL v2".into())),
         }
     }
 
@@ -166,7 +166,7 @@ impl ProxyBackend {
 
     pub fn restore_primary(&self) {
         self.use_fallback.store(false, Ordering::SeqCst);
-        *self.active_label.lock() = "CYL-Proto v1.3 (主通道)".into();
+        *self.active_label.lock() = "CYL v2".into();
     }
 
     pub fn is_fallback_active(&self) -> bool {
@@ -202,10 +202,30 @@ impl ProxyBackend {
         }
 
         if let Some(sess) = &self.primary {
-            let mut loca_stream = sess.open_tcp_stream(target).await?;
-            if let Some(init) = initial_bytes {
-                loca_stream.write_all(init).await?;
-            }
+            // 0-RTT OpenStream piggyback: carry already-buffered initial bytes OR grab the
+            // immediate TLS ClientHello (arriving within <1ms over loopback/LAN) in the same
+            // P0 OpenStream frame so server flushes ClientHello the instant outbound connects!
+            let mut init_payload = match initial_bytes {
+                Some(b) if !b.is_empty() => Bytes::copy_from_slice(b),
+                _ => {
+                    let mut peek_buf = [0u8; 1024];
+                    match tokio::time::timeout(
+                        Duration::from_millis(4),
+                        client_stream.read(&mut peek_buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => return Ok(0),
+                        Ok(Ok(n)) => Bytes::copy_from_slice(&peek_buf[..n]),
+                        Ok(Err(e)) => return Err(e.into()),
+                        Err(_) => Bytes::new(),
+                    }
+                }
+            };
+            let init_len = init_payload.len() as u64;
+            let mut loca_stream = sess
+                .open_tcp_stream_with_initial_data(target, std::mem::take(&mut init_payload))
+                .await?;
             let (a, b) = tokio::io::copy_bidirectional_with_sizes(
                 client_stream,
                 &mut loca_stream,
@@ -213,7 +233,7 @@ impl ProxyBackend {
                 64 * 1024,
             )
             .await?;
-            return Ok(a + b);
+            return Ok(init_len + a + b);
         }
 
         anyhow::bail!("no active proxy backend available")
@@ -531,16 +551,26 @@ async fn handle_http(
     router: Arc<Router>,
     tracker: Arc<LanTracker>,
 ) -> anyhow::Result<()> {
-    let mut header_buf = Vec::with_capacity(1024);
+    // Buffered chunk read (1 syscall per request instead of 1-byte-at-a-time read_exact loop)
+    let mut header_buf = Vec::with_capacity(2048);
     header_buf.push(first_byte);
-    let mut tmp = [0u8; 1];
-    while header_buf.len() < 16384 {
-        stream.read_exact(&mut tmp).await?;
-        header_buf.push(tmp[0]);
-        if header_buf.ends_with(b"\r\n\r\n") {
-            break;
+    let mut chunk = [0u8; 2048];
+    let hdr_end = loop {
+        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
-    }
+        if header_buf.len() >= 16384 {
+            anyhow::bail!("HTTP proxy header too large");
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("unexpected EOF reading HTTP proxy header");
+        }
+        header_buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let trailing = header_buf[hdr_end..].to_vec();
+    header_buf.truncate(hdr_end);
 
     let req_str = String::from_utf8_lossy(&header_buf);
     let first_line = req_str.lines().next().unwrap_or("");
@@ -553,7 +583,7 @@ async fn handle_http(
         let target = parse_host_port(uri, 443)?;
         let action = router.decide_for_client(&target, is_lan);
         stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CathaysiaLink/2.1\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CathaysiaLink/2.2\r\n\r\n")
             .await?;
 
         let mut counted = LanCountingStream {
@@ -561,14 +591,18 @@ async fn handle_http(
             peer_ip: peer.ip(),
             tracker: &tracker,
         };
+        let init_opt = (!trailing.is_empty()).then_some(trailing.as_slice());
         match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;
                 let _ = remote.set_nodelay(true);
+                if let Some(init) = init_opt {
+                    remote.write_all(init).await?;
+                }
                 let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await?;
             }
             RouteAction::Proxy => {
-                let _ = backend.proxy_tcp(&mut counted, target, None).await?;
+                let _ = backend.proxy_tcp(&mut counted, target, init_opt).await?;
             }
         }
     } else {
@@ -588,10 +622,10 @@ async fn handle_http(
         };
 
         let action = router.decide_for_client(&target, is_lan);
-        // Convert absolute-form proxy request (`GET http://host/path HTTP/1.1`) to origin-form
-        // (`GET /path HTTP/1.1`) so strict origin servers (including Shadowrocket connectivity tests)
-        // always respond cleanly!
-        let forward_buf = rewrite_proxy_http_request(&header_buf);
+        let mut forward_buf = rewrite_proxy_http_request(&header_buf);
+        if !trailing.is_empty() {
+            forward_buf.extend_from_slice(&trailing);
+        }
         let mut counted = LanCountingStream {
             inner: &mut stream,
             peer_ip: peer.ip(),
@@ -600,6 +634,7 @@ async fn handle_http(
         match action {
             RouteAction::Direct => {
                 let mut remote = TcpStream::connect(target.to_string()).await?;
+                let _ = remote.set_nodelay(true);
                 remote.write_all(&forward_buf).await?;
                 let _ = tokio::io::copy_bidirectional(&mut counted, &mut remote).await?;
             }

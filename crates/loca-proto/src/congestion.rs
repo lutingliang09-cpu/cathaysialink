@@ -302,6 +302,31 @@ impl DelayBoundedBrutal {
     pub fn delivery_rate_bps(&self) -> u64 {
         self.delivery_rate_bps
     }
+
+    /// Seed a newly created Make-Before-Break replacement carrier with the verified RTT and
+    /// measured delivery ceiling of an active sibling so rotation/port-hopping never cold-starts
+    /// or slams into an ISP BRAS policer.
+    pub fn seed_prior(&mut self, min_rtt_ms: f64, delivery_rate_bps: u64) {
+        if min_rtt_ms.is_finite() && min_rtt_ms > 1.0 && min_rtt_ms < 2000.0 {
+            if !self.rtt_initialized || min_rtt_ms < self.min_rtt_ms {
+                self.rtt_initialized = true;
+                self.min_rtt_ms = min_rtt_ms;
+                self.srtt_ms = min_rtt_ms;
+                self.rttvar_ms = (min_rtt_ms * 0.08).max(2.0);
+            }
+        }
+        if delivery_rate_bps >= 500_000 {
+            let clamped = delivery_rate_bps.min(self.cfg.target_bps);
+            self.delivery_measured = true;
+            self.delivery_rate_bps = clamped;
+            self.max_delivery_bps = clamped;
+            self.max_delivery_updated_at = Instant::now();
+            self.pacing_rate_bps = clamped.clamp(250_000, self.cfg.target_bps);
+            let rtt_secs = (self.srtt_ms / 1000.0).clamp(0.01, 2.0);
+            self.cwnd_bytes = ((self.pacing_rate_bps as f64 * rtt_secs * 1.30) as u64)
+                .clamp(64 * 1024, 3_500_000);
+        }
+    }
 }
 
 #[cfg(test)]

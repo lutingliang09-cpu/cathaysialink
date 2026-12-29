@@ -109,13 +109,17 @@ impl PanelAdminConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalServerSettings {
     pub node_name: String,
     pub loca_tcp_port: u16,
     pub loca_udp_port: u16,
     pub loca_udp_hop_range: Option<(u16, u16)>,
-    /// "borrow_decoy" (no domain needed) or "own_cert" (Cloudflare / ACME PEM)
+    /// "own_cert" (ACME / CA real TLS cert, recommended) or "borrow_decoy" (IP-only fallback)
     pub camo_mode: String,
     pub decoy_host: String,
     pub domain: Option<String>,
@@ -125,6 +129,11 @@ pub struct GlobalServerSettings {
     pub target_bandwidth_mbps: u64,
     pub anytls_padding: bool,
     pub udp_cert_pin_sha256: Option<String>,
+    /// Stateless BLAKE3 UDP packet obfuscation wrapping Quinn QUIC (defeats QUIC DPI & ISP QoS).
+    #[serde(default = "default_true")]
+    pub udp_obfs_enabled: bool,
+    #[serde(default)]
+    pub udp_obfs_key: String,
 
     // Managed Xray (VLESS + XHTTP + REALITY)
     pub vless_enabled: bool,
@@ -169,6 +178,8 @@ impl Default for GlobalServerSettings {
             target_bandwidth_mbps: 200,
             anytls_padding: true,
             udp_cert_pin_sha256: None,
+            udp_obfs_enabled: true,
+            udp_obfs_key: random_urlsafe(24),
 
             vless_enabled: true,
             vless_port: 8443,
@@ -190,6 +201,18 @@ impl Default for GlobalServerSettings {
             hy2_cert_pin_sha256: None,
             min_client_version: None,
         }
+    }
+}
+
+impl GlobalServerSettings {
+    pub fn effective_udp_obfs_key(&self) -> Option<[u8; 32]> {
+        if !self.udp_obfs_enabled || self.udp_obfs_key.is_empty() {
+            return None;
+        }
+        Some(blake3::derive_key(
+            "cyl-udp-obfs-v2",
+            self.udp_obfs_key.as_bytes(),
+        ))
     }
 }
 
@@ -434,6 +457,13 @@ impl PanelDb {
         tuning.congestion.target_bps =
             (self.server.target_bandwidth_mbps.max(10) * 1_000_000) / 8;
         tuning.anytls_padding = self.server.anytls_padding;
+        tuning.udp_obfs = self.server.udp_obfs_enabled;
+        tuning.udp_obfs_key = if self.server.udp_obfs_enabled && !self.server.udp_obfs_key.is_empty()
+        {
+            Some(self.server.udp_obfs_key.clone())
+        } else {
+            None
+        };
 
         NodeConfig {
             id: line.id.clone(),

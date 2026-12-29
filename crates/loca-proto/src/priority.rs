@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-/// 3-tier traffic priority engineered for TikTok Live scraping + multi-phone live video:
-/// - P0: Control, DNS, OpenStream, TLS handshake, small API requests (<1.5KB)
-/// - P1: WebSocket danmaku/gift/interactive frames & UDP datagrams
-/// - P2: Bulk live video (FLV/HLS) & large downloads
+/// 3-tier transport-level traffic priority based purely on flow dynamics:
+/// - P0: Control, DNS, OpenStream, TLS handshake records, and small interactive/keepalive messages
+/// - P1: Fast-Start lane (first 1 MiB of any newly opened stream — covers HTTP/2 headers + initial media GOP)
+/// - P2: Sustained bulk transfers (>1 MiB transferred)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Priority {
@@ -28,7 +28,10 @@ impl Priority {
     }
 }
 
-/// Classify an outbound application payload into P0/P1/P2.
+/// Fast-Start P1 budget per newly opened stream (1 MiB covers TLS + HTTP/2 + initial IDR keyframe GOP).
+pub const FAST_START_P1_BYTES: u64 = 1024 * 1024;
+
+/// Classify an outbound application payload into P0/P1/P2 strictly from transport/flow properties.
 pub fn classify_traffic(
     is_first_chunk: bool,
     target_port: u16,
@@ -36,60 +39,32 @@ pub fn classify_traffic(
     payload: &[u8],
     stream_bytes_transferred: u64,
 ) -> Priority {
-    // DNS or connection setup / TLS ClientHello / initial small API call
+    // DNS or connection setup / TLS handshake record (0x16 0x03 ..)
     if target_port == 53 || target_port == 853 || is_first_chunk {
         return Priority::P0;
     }
     if payload.len() >= 3 && payload[0] == 0x16 && payload[1] == 0x03 {
         return Priority::P0;
     }
-    if let Some(host) = host_hint {
-        let lower = host.to_ascii_lowercase();
-        if lower.contains("frontier")
-            || lower.contains("webcast")
-            || lower.contains("api")
-            || lower.contains("im-")
-        {
-            return if payload.len() <= 1536 {
-                Priority::P0
-            } else {
-                Priority::P1
-            };
-        }
-        if lower.contains("tiktok.com")
-            || lower.contains("tiktokv.com")
-            || lower.contains("ttwstatic.com")
-            || lower.contains("byteoversea.com")
-            || lower.contains("ibyteimg.com")
-        {
-            if stream_bytes_transferred < 16 * 1024 && payload.len() <= 1536 {
-                return Priority::P0;
-            }
-            if stream_bytes_transferred < 512 * 1024 {
-                return Priority::P1;
-            }
-        }
-        if lower.contains("pull-")
-            || lower.contains("cdn")
-            || lower.contains("flv")
-            || lower.contains("hls")
-            || lower.contains("video")
-        {
-            // Fast-Start Video Lane: the first 512 KB of any newly opened video/CDN stream
-            // (MP4 moov header + first GOP keyframe) gets P1 so swiping to a new
-            // TikTok short video or live room jumps ahead of stale P2 background pre-fetches!
-            return if stream_bytes_transferred < 512 * 1024 {
-                Priority::P1
-            } else {
-                Priority::P2
-            };
-        }
-    }
-    // Small interactive / API / WebSocket messages jump ahead of bulk streams
-    if stream_bytes_transferred < 8 * 1024 && payload.len() <= 1536 {
+    // Small signaling / WebSocket / RPC frames stay responsive even on long-lived flows
+    if payload.len() <= 512 && stream_bytes_transferred < 256 * 1024 {
         return Priority::P0;
     }
-    if stream_bytes_transferred < 384 * 1024 {
+    if stream_bytes_transferred < 32 * 1024 && payload.len() <= 1536 {
+        return Priority::P0;
+    }
+    // Interactive API/signaling subdomains keep small packets in P0 even after initial warmup
+    if let Some(host) = host_hint {
+        let lower = host.to_ascii_lowercase();
+        if (lower.contains("api") || lower.contains("ws") || lower.contains("im-") || lower.contains("frontier") || lower.contains("webcast"))
+            && payload.len() <= 1536
+        {
+            return Priority::P0;
+        }
+    }
+    // Fast-Start lane: the first 1 MiB of any newly opened stream gets P1 so freshly opened
+    // pages/media streams jump immediately ahead of steady-state P2 bulk transfers.
+    if stream_bytes_transferred < FAST_START_P1_BYTES {
         return Priority::P1;
     }
     Priority::P2
@@ -152,6 +127,28 @@ impl<T> PriorityQueue<T> {
         !self.p0.is_empty() || !self.p1.is_empty()
     }
 
+    /// Retain only items matching `keep`, returning how many were evicted (used for instant
+    /// cancellation purge when a logical stream is closed/reset).
+    pub fn retain<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let before = self.len();
+        self.p0.retain(|x| keep(x));
+        self.p1.retain(|x| keep(x));
+        self.p2.retain(|x| keep(x));
+        before.saturating_sub(self.len())
+    }
+
+    pub fn any<F>(&self, mut pred: F) -> bool
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.p0.iter().any(&mut pred)
+            || self.p1.iter().any(&mut pred)
+            || self.p2.iter().any(pred)
+    }
+
     /// Pop only high-priority P0/P1 frames (never blocked by P2 bulk carrier saturation!).
     pub fn pop_hi(&mut self) -> Option<(Priority, T)> {
         if let Some(item) = self.p0.pop_front() {
@@ -206,19 +203,19 @@ mod tests {
     }
 
     #[test]
-    fn classify_tiktok_hosts_correctly() {
+    fn classify_flow_dynamics_correctly() {
         assert_eq!(
-            classify_traffic(false, 443, Some("webcast.tiktok.com"), b"{\"room\":1}", 50000),
+            classify_traffic(false, 443, Some("api.example.com"), b"{\"ok\":1}", 50_000),
             Priority::P0
         );
-        // First 384KB of a newly swiped TikTok video gets Fast-Start P1!
+        // First 1 MiB of any newly opened media/CDN stream gets Fast-Start P1
         assert_eq!(
-            classify_traffic(false, 443, Some("v16m-webapp.tiktokcdn-us.com"), &[0u8; 1100], 64_000),
+            classify_traffic(false, 443, Some("cdn.example.net"), &[0u8; 1100], 600_000),
             Priority::P1
         );
-        // Sustained bulk video past 512KB settles into P2
+        // Sustained bulk transfer past 1 MiB settles into P2
         assert_eq!(
-            classify_traffic(false, 443, Some("pull-flv-f1.tiktokcdn.com"), &[0u8; 1100], 600_000),
+            classify_traffic(false, 443, Some("cdn.example.net"), &[0u8; 1100], 1_200_000),
             Priority::P2
         );
     }

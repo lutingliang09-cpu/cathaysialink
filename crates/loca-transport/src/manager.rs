@@ -128,9 +128,9 @@ async fn supervise_tcp_pool(
             })
             .collect();
 
-        // Smooth connection rotation:
-        // 1. Evade long-lived flow fingerprinting / token buckets (bytes or age)
-        // 2. ECMP Auto-Rehash: silently drain & replace any stripe hashed onto a slow ECMP path!
+        // Make-Before-Break smooth connection rotation:
+        // Dial & warm-verify replacement stripe BEFORE draining the old one so active streams
+        // experience zero throughput drop or cold-start stall!
         let rotate_bytes = node.tuning.tcp_rotate_mb.saturating_mul(1024 * 1024);
         let rotate_secs = node.tuning.tcp_rotate_secs;
         let slow_stragglers = session.pool().slow_tcp_stragglers();
@@ -143,17 +143,46 @@ async fn supervise_tcp_pool(
                 let is_slow_ecmp = slow_stragglers.contains(&c.id);
                 if over_bytes || over_age || is_slow_ecmp {
                     debug!(
-                        "Rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
+                        "Make-Before-Break rotating StealthTCP carrier {} (age={}s, srtt={:.0}ms, slow_ecmp={})",
                         c.id, c.age_secs, c.srtt_ms, is_slow_ecmp
                     );
                     last_rotate_at = Instant::now();
-                    session.drain_carrier_gracefully(c.id);
-                    let sess_drain = session.clone();
-                    let cid_drain = c.id;
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-                        sess_drain.kill_carrier(cid_drain);
-                    });
+                    let new_cid = next_cid.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(new_carrier) = StealthTcpCarrier::connect_client(
+                        new_cid,
+                        &server_addr,
+                        session.session_id(),
+                        master_key,
+                        &node.camouflage,
+                        node.tuning.anytls_padding,
+                        allow_insecure_cert_for_test,
+                    )
+                    .await
+                    {
+                        session.attach_carrier(new_carrier);
+                        let verified = session
+                            .warm_and_verify_carrier(
+                                new_cid,
+                                CarrierKind::StealthTcp,
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        if verified {
+                            session.drain_carrier_gracefully(c.id);
+                            let sess_drain = session.clone();
+                            let cid_drain = c.id;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(4)).await;
+                                sess_drain.kill_carrier(cid_drain);
+                            });
+                        } else {
+                            warn!(
+                                "Make-Before-Break verification failed for new StealthTCP carrier {}; keeping existing carrier {}",
+                                new_cid, c.id
+                            );
+                            session.kill_carrier(new_cid);
+                        }
+                    }
                     break; // rotate one at a time smoothly
                 }
             }
@@ -284,6 +313,7 @@ async fn supervise_udp_carrier(
 
             if let Some(sock_addr) = resolved {
                 let cid = next_cid.fetch_add(1, Ordering::Relaxed);
+                let obfs_key = node.effective_udp_obfs_key();
                 match TurboUdpCarrier::connect_client(
                     cid,
                     sock_addr,
@@ -291,6 +321,7 @@ async fn supervise_udp_carrier(
                     master_key,
                     &node.camouflage,
                     node.tuning.congestion.clone(),
+                    obfs_key,
                     allow_insecure_cert_for_test,
                 )
                 .await
@@ -300,10 +331,33 @@ async fn supervise_udp_carrier(
                         info!("Attached TurboUDP carrier {}", carrier.label());
                         let old_ids: Vec<u32> = active_udps.iter().map(|c| c.id).collect();
                         session.attach_carrier(carrier);
+                        // Make-Before-Break: verify bidirectional Ping/Pong & seed congestion prior
+                        // BEFORE draining old UDP carrier so periodic port hopping causes zero stall!
+                        let verified = if !old_ids.is_empty() {
+                            session
+                                .warm_and_verify_carrier(
+                                    cid,
+                                    CarrierKind::TurboUdp,
+                                    Duration::from_millis(2500),
+                                )
+                                .await
+                        } else {
+                            true
+                        };
+                        if !verified {
+                            warn!(
+                                "Make-Before-Break verification failed for new TurboUDP carrier {}; keeping existing UDP carrier(s)",
+                                cid
+                            );
+                            session.kill_carrier(cid);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(8_000);
+                            continue;
+                        }
                         last_hop_at = Instant::now();
                         backoff_ms = 500;
 
-                        // Smoothly drain old UDP carrier after new port warms up
+                        // Smoothly drain old UDP carrier after new port is warm & verified
                         for old_id in old_ids {
                             session.drain_carrier_gracefully(old_id);
                             let sess_drain = session.clone();

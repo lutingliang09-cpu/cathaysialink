@@ -1,11 +1,13 @@
 import React, { useState } from "react";
-import { CheckCircle2, Copy, ShieldCheck, Smartphone, Wifi, X } from "lucide-react";
+import { CheckCircle2, Copy, QrCode, ShieldCheck, Wifi, X } from "lucide-react";
 import type { LanDeviceSnapshot, ShadowrocketLanInfo } from "../types";
 
 interface Props {
   info: ShadowrocketLanInfo;
   lanEnabled: boolean;
   lanDevices: LanDeviceSnapshot[];
+  directVlessUri?: string | null;
+  directHy2Uri?: string | null;
   onAllowFirewall: () => Promise<void>;
   onClose: () => void;
   onCopy: (text: string, label: string) => void;
@@ -15,16 +17,20 @@ export const QrModal: React.FC<Props> = ({
   info,
   lanEnabled,
   lanDevices,
+  directVlessUri,
+  directHy2Uri,
   onAllowFirewall,
   onClose,
   onCopy,
 }) => {
-  const [proto, setProto] = useState<"http" | "socks5">("http");
+  const [proto, setProto] = useState<"http" | "socks5" | "direct">("http");
   const [fwBusy, setFwBusy] = useState(false);
 
-  const activeSvg = proto === "http" ? info.http_qr_svg : info.qr_svg;
-  const activeSummary = proto === "http" ? info.http_manual_summary : info.manual_summary;
-  const activeUri = proto === "http" ? info.http_uri : info.socks5_uri;
+  const hasDirect = Boolean(directVlessUri || directHy2Uri);
+  const effectiveProto = proto === "direct" && !hasDirect ? "http" : proto;
+  const activeSvg = effectiveProto === "http" ? info.http_qr_svg : info.qr_svg;
+  const activeSummary = effectiveProto === "http" ? info.http_manual_summary : info.manual_summary;
+  const activeUri = effectiveProto === "http" ? info.http_uri : info.socks5_uri;
 
   async function handleFw() {
     setFwBusy(true);
@@ -39,123 +45,153 @@ export const QrModal: React.FC<Props> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-box"
-        style={{ gap: 11, padding: "16px 20px", maxWidth: 460 }}
+        style={{ maxWidth: 440 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="section-head" style={{ marginBottom: 0 }}>
           <div className="section-title">
-            <Smartphone size={17} color="#06b6d4" />
-            企业手机端 Shadowrocket 一键扫码接入
+            <QrCode size={16} color="var(--accent-cyan)" />
+            局域网共享与移动接入
           </div>
           <button className="btn" style={{ padding: "5px 8px" }} onClick={onClose}>
             <X size={15} />
           </button>
         </div>
 
-        {!lanEnabled && (
-          <div className="badge amber" style={{ borderRadius: 10, padding: "7px 10px" }}>
-            提示：请先打开总控台「局域网共享」并连接节点！
-          </div>
-        )}
-
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 6 }}>
           <button
-            className={`btn ${proto === "http" ? "btn-cyan" : ""}`}
-            style={{ flex: 1, justifyContent: "center", padding: "7px 10px", fontSize: 12.5 }}
+            className={`btn ${effectiveProto === "http" ? "btn-cyan" : ""}`}
+            style={{ flex: 1, padding: "7px 8px" }}
             onClick={() => setProto("http")}
           >
-            HTTP 代理（推荐 · 刷 TikTok 最稳）
+            HTTP 代理
           </button>
           <button
-            className={`btn ${proto === "socks5" ? "btn-cyan" : ""}`}
-            style={{ flex: 1, justifyContent: "center", padding: "7px 10px", fontSize: 12.5 }}
+            className={`btn ${effectiveProto === "socks5" ? "btn-cyan" : ""}`}
+            style={{ flex: 1, padding: "7px 8px" }}
             onClick={() => setProto("socks5")}
           >
-            SOCKS5 代理（含远程 DNS）
+            SOCKS5 代理
           </button>
-        </div>
-
-        <div
-          className="qr-frame"
-          style={{ padding: 10, width: 204, height: 204 }}
-          dangerouslySetInnerHTML={{ __html: activeSvg }}
-        />
-
-        <div className="card" style={{ padding: "10px 12px", background: "var(--bg-elevated)" }}>
-          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 3 }}>
-            {proto === "http"
-              ? "单端口 HTTP 隧道（免 UDP 阻断、走 HTTP/2 防 TikTok 断流与串 IP）"
-              : "SOCKS5 协议（自动拦截 QUIC UDP:443 并走住宅 DNS-over-TCP 零泄露）"}
-          </div>
-          <div className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
-            {activeSummary}
-          </div>
-        </div>
-
-        {lanDevices.length > 0 ? (
-          <div
-            className="badge green"
-            style={{ borderRadius: 10, padding: "7px 10px", display: "flex", alignItems: "center", gap: 8 }}
-          >
-            <CheckCircle2 size={15} />
-            已连通 {lanDevices.length} 台手机：
-            {lanDevices.map((d) => `${d.ip} (${d.connections} 连接)`).join(" · ")}
-          </div>
-        ) : (
-          <div
-            className="card"
-            style={{
-              padding: "9px 12px",
-              background: "rgba(245, 158, 11, 0.08)",
-              border: "1px solid rgba(245, 158, 11, 0.28)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-              <Wifi size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-              尚未检测到手机接入：Windows「公用 Wi-Fi」默认拦截局域网入站，请先点右侧一键放行防火墙（弹出 UAC 点「是」）。
-            </div>
+          {hasDirect && (
             <button
-              className="btn btn-primary"
-              style={{ whiteSpace: "nowrap", padding: "6px 10px", fontSize: 12 }}
-              disabled={fwBusy}
-              onClick={handleFw}
+              className={`btn ${effectiveProto === "direct" ? "btn-cyan" : ""}`}
+              style={{ flex: 1, padding: "7px 8px" }}
+              onClick={() => setProto("direct")}
             >
-              <ShieldCheck size={14} /> {fwBusy ? "放行中..." : "放行防火墙"}
+              直连节点
             </button>
+          )}
+        </div>
+
+        {effectiveProto !== "direct" ? (
+          <>
+            {!lanEnabled && (
+              <div className="badge amber" style={{ borderRadius: 8, padding: "7px 10px" }}>
+                需先开启首页「局域网共享」并启动连接
+              </div>
+            )}
+
+            <div
+              className="qr-frame"
+              dangerouslySetInnerHTML={{ __html: activeSvg }}
+            />
+
+            <div className="card" style={{ padding: "10px 12px", background: "var(--bg-elevated)", boxShadow: "none" }}>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 3 }}>
+                {effectiveProto === "http"
+                  ? "单端口 HTTP 隧道，适用 Shadowrocket / Happ 等客户端"
+                  : "SOCKS5 协议，支持远程 DNS 解析"}
+              </div>
+              <div className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
+                {activeSummary}
+              </div>
+            </div>
+
+            {lanDevices.length > 0 ? (
+              <div
+                className="badge emerald"
+                style={{ borderRadius: 8, padding: "7px 10px", display: "flex", alignItems: "center", gap: 7 }}
+              >
+                <CheckCircle2 size={14} />
+                已接入 {lanDevices.length} 台设备：
+                {lanDevices.map((d) => `${d.ip} (${d.connections})`).join(" · ")}
+              </div>
+            ) : (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border)",
+                  fontSize: 12,
+                  color: "var(--text-muted)",
+                }}
+              >
+                <Wifi size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                同网段设备无法连接时，可先点击下方「放行防火墙」。
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button
+                className="btn"
+                disabled={fwBusy}
+                onClick={handleFw}
+              >
+                <ShieldCheck size={14} /> {fwBusy ? "处理中" : "放行防火墙"}
+              </button>
+              <button
+                className="btn btn-cyan"
+                onClick={() =>
+                  onCopy(activeUri, effectiveProto === "http" ? "HTTP 链接" : "SOCKS5 链接")
+                }
+              >
+                <Copy size={14} /> 复制链接
+              </button>
+            </div>
+          </>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+              跨网段或离开局域网时，可将当前线路的直连节点导入 Shadowrocket / Happ 使用。
+            </div>
+            {directVlessUri && (
+              <div className="card" style={{ padding: "10px 12px", background: "var(--bg-elevated)", boxShadow: "none" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 12.5 }}>VLESS (XHTTP + REALITY)</span>
+                  <button
+                    className="btn btn-cyan"
+                    style={{ padding: "5px 10px" }}
+                    onClick={() => onCopy(directVlessUri, "VLESS 节点链接")}
+                  >
+                    <Copy size={13} /> 复制
+                  </button>
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {directVlessUri.slice(0, 72)}...
+                </div>
+              </div>
+            )}
+            {directHy2Uri && (
+              <div className="card" style={{ padding: "10px 12px", background: "var(--bg-elevated)", boxShadow: "none" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 12.5 }}>Hysteria2 (UDP 端口跳跃)</span>
+                  <button
+                    className="btn btn-cyan"
+                    style={{ padding: "5px 10px" }}
+                    onClick={() => onCopy(directHy2Uri, "Hysteria2 节点链接")}
+                  >
+                    <Copy size={13} /> 复制
+                  </button>
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {directHy2Uri.slice(0, 72)}...
+                </div>
+              </div>
+            )}
           </div>
         )}
-
-        <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
-          <b>3 步接入：</b>1. 确保手机与电脑在同一 Wi-Fi 网段（如 192.168.1.x）并点上方「放行防火墙」；
-          2. Shadowrocket 左上角扫码；3. 选中节点点「连通性测试」见绿色毫秒数后开开关即可。
-        </div>
-
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <button
-            className="btn"
-            style={{ padding: "7px 11px", fontSize: 12.5 }}
-            disabled={fwBusy}
-            onClick={handleFw}
-          >
-            <ShieldCheck size={14} /> 放行 Windows 防火墙
-          </button>
-          <button
-            className="btn btn-cyan"
-            style={{ padding: "7px 11px", fontSize: 12.5 }}
-            onClick={() =>
-              onCopy(
-                activeUri,
-                proto === "http" ? "Shadowrocket HTTP 链接" : "Shadowrocket SOCKS5 链接",
-              )
-            }
-          >
-            <Copy size={14} /> 复制当前链接
-          </button>
-        </div>
       </div>
     </div>
   );
