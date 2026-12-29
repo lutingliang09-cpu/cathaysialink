@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.2.1] - 2026-12-29
+
+### Fixed
+- **Nezha Pulse-Storm (`150 ms -> 1,700 ms + 15% loss`) Zero-Throughput Failover Trap**:
+  - `CarrierPool::tick_health()`, `active_udp_carrier_id()`, `is_udp_healthy_for_retx()`, and `snapshot()` previously excluded `CarrierHealth::Degraded` for `TurboUdp` while allowing it for `StealthTcp`. Whenever an evening pulse wave pushed `queue_delay > 85 ms`, `TurboUdp` was falsely banished into `Multi-TCP Failover`, where TCP collapsed to `0.0 Mbps` under 15% loss + 1.5 s RTT while UDP sat idle at 520–740 ms. `Degraded` UDP now stays active throughout pulse waves (failover triggers strictly on `Throttled`, `Draining`, or `Dead`).
+  - Scaled silent-carrier eviction timeouts dynamically with live SRTT for both `TurboUdp` (`3–7.5 s`) and `StealthTcp` (`6–12 s`) so high-RTT pulse waves never falsely evict live carriers.
+- **Jitter-Aware RFC 9002 Fast-Retransmit Thresholds**:
+  - Replaced fixed `6-pkt / 12 ms` fast-retransmit trigger (which false-fired under 55–85 Mbps evening jitter bursts and prematurely logged `record_loss`) with adaptive jitter-aware thresholds (`12–16` ordinals and `(udp_jit * 1.5).clamp(25, 220) ms`), letting staggered interleaved FEC recover bursts first in 0 extra RTT.
+
+---
+
 ## [2.2.0] - 2026-12-29
 
 ### Added

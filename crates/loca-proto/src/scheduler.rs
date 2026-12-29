@@ -519,7 +519,10 @@ impl CarrierPool {
             .values()
             .filter(|s| {
                 s.carrier.kind() == CarrierKind::TurboUdp
-                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+                    && matches!(
+                        s.health,
+                        CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
+                    )
             })
             .min_by(|a, b| {
                 let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
@@ -580,8 +583,11 @@ impl CarrierPool {
             .get(&carrier_id)
             .map(|s| {
                 s.carrier.kind() == CarrierKind::TurboUdp
-                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
-                    && s.cc.unrecovered_loss_rate() < 0.45
+                    && matches!(
+                        s.health,
+                        CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
+                    )
+                    && s.cc.unrecovered_loss_rate() < 0.50
             })
             .unwrap_or(false)
     }
@@ -729,18 +735,20 @@ impl CarrierPool {
             }
             // Asymmetric blackhole detection: if outbound frames sent on this carrier receive
             // ZERO ACKs or Pongs for `eff_timeout`, evict immediately even if inbound Pings arrive!
-            // Scale UDP timeout gently with measured SRTT so a real 1,200–1,750ms evening pulse
-            // wave never falsely evicts a live carrier while a 150ms blackhole still evicts in 3s.
+            // Scale BOTH UDP & TCP eviction timeouts with live SRTT so a real 1,200–1,750ms pulse
+            // wave never falsely kills live carriers while a normal 150ms blackhole still evicts in 3s!
+            let carrier_srtt = slot
+                .carrier
+                .transport_rtt_ms()
+                .unwrap_or_else(|| slot.cc.srtt_ms())
+                .clamp(50.0, 2_500.0);
             let eff_timeout = if slot.carrier.kind() == CarrierKind::TurboUdp {
-                let udp_srtt = slot
-                    .carrier
-                    .transport_rtt_ms()
-                    .unwrap_or_else(|| slot.cc.srtt_ms())
-                    .clamp(50.0, 2_000.0);
-                let dynamic_ms = (udp_srtt * 3.0 + 1_000.0).clamp(3_000.0, 6_000.0) as u64;
-                dead_timeout.min(Duration::from_millis(dynamic_ms))
+                let dynamic_ms = (carrier_srtt * 3.0 + 1_500.0).clamp(3_000.0, 7_500.0) as u64;
+                Duration::from_millis(dynamic_ms)
             } else {
-                dead_timeout
+                let dynamic_ms = (carrier_srtt * 4.0 + 3_000.0)
+                    .clamp(dead_timeout.as_millis() as f64, 12_000.0) as u64;
+                Duration::from_millis(dynamic_ms)
             };
             if let Some(since) = slot.unacked_since {
                 if now.saturating_duration_since(since) >= eff_timeout {
@@ -759,9 +767,16 @@ impl CarrierPool {
             g.cfg.mode,
             EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority
         ) {
+            // CRITICAL: Include `CarrierHealth::Degraded` for TurboUdp! Under a real evening pulse
+            // storm (150ms -> 700-1,750ms RTT + 15% loss), `queue_delay > 85ms` puts UDP in `Degraded`
+            // while still delivering 10-50x more throughput than TCP (which collapses to ~0 Mbps at
+            // 15% loss + 1,500ms RTT!). Only fail over when UDP is genuinely `Throttled`, `Draining`, or `Dead`!
             let has_healthy_udp = g.slots.values().any(|s| {
                 s.carrier.kind() == CarrierKind::TurboUdp
-                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+                    && matches!(
+                        s.health,
+                        CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
+                    )
             });
             let has_healthy_tcp = g.slots.values().any(|s| {
                 s.carrier.kind() == CarrierKind::StealthTcp
@@ -1135,10 +1150,15 @@ impl CarrierPool {
             EngineMode::AutoAdaptive | EngineMode::TikTokLivePriority => {
                 if g.udp_failover_active {
                     "Multi-TCP Failover".into()
-                } else if carriers
-                    .iter()
-                    .any(|c| c.kind == CarrierKind::TurboUdp && c.health == CarrierHealth::Active)
-                {
+                } else if carriers.iter().any(|c| {
+                    c.kind == CarrierKind::TurboUdp
+                        && matches!(
+                            c.health,
+                            CarrierHealth::Active
+                                | CarrierHealth::Warming
+                                | CarrierHealth::Degraded
+                        )
+                }) {
                     "TurboUDP + TCP Warm".into()
                 } else if carriers
                     .iter()

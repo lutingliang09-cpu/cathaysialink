@@ -2264,8 +2264,14 @@ impl LocaSession {
                 .record_rx_feedback(ack.carrier_id, ack.rx_goodput_bps);
         }
         let now = Instant::now();
-        let (udp_srtt, _) = self.inner.pool.udp_srtt_and_jitter_ms();
-        let retx_cooldown = Duration::from_millis((udp_srtt * 0.85).clamp(45.0, 450.0) as u64);
+        let (udp_srtt, udp_jit) = self.inner.pool.udp_srtt_and_jitter_ms();
+        let retx_cooldown = Duration::from_millis((udp_srtt * 0.85).clamp(55.0, 600.0) as u64);
+        // Jitter-aware RFC 9002 reordering thresholds: sits above the FEC stagger window and normal
+        // ISP path jitter so minor packet reordering NEVER triggers false fast-retransmits or
+        // spurious `Throttled` failover, while genuine drops still heal in 1 RTT!
+        let reorder_time_thresh =
+            Duration::from_millis((udp_jit * 1.5).clamp(25.0, 220.0) as u64);
+        let reorder_pkts: u64 = if udp_jit >= 60.0 { 16 } else { 12 };
         let mut acked_entries = Vec::new();
         let mut fast_retransmit: Vec<(u32, u64, u8, Frame)> = Vec::new();
 
@@ -2318,9 +2324,9 @@ impl LocaSession {
                         e.carrier_kind == CarrierKind::TurboUdp
                             && e.udp_ordinal > 0
                             && in_safe_sack
-                            && max_udp_ord >= e.udp_ordinal.saturating_add(6)
+                            && max_udp_ord >= e.udp_ordinal.saturating_add(reorder_pkts)
                             && max_udp_sent_at.saturating_duration_since(e.sent_at)
-                                >= Duration::from_millis(12)
+                                >= reorder_time_thresh
                             && now.saturating_duration_since(e.last_retx_at) >= retx_cooldown
                     })
                     .map(|(&seq, _)| seq)
@@ -4447,11 +4453,11 @@ mod tests {
         session.pool().record_rtt(201, Duration::from_millis(160));
         session.pool().record_rtt(202, Duration::from_millis(220));
 
-        // Seed 10 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=10
-        let base_t = Instant::now() - Duration::from_millis(200);
+        // Seed 16 in-flight P2 frames on TurboUdp with monotonic udp_ordinal 1..=16
+        let base_t = Instant::now() - Duration::from_millis(250);
         {
             let mut inf = session.inner.inflight.lock();
-            for seq in 1..=10u64 {
+            for seq in 1..=16u64 {
                 let sent_at = base_t + Duration::from_millis(seq * 5);
                 let frame = Frame::new(
                     FrameType::StreamData,
@@ -4482,14 +4488,14 @@ mod tests {
                 .store(inf.udp_count, Ordering::Relaxed);
         }
 
-        // ACK frames 1 and 3..=10 (leaving seq 2 missing: gap of 8 ordinals and 40ms >= 12ms!)
+        // ACK frames 1 and 3..=16 (leaving seq 2 missing: gap of 14 ordinals >= 12 and 70ms >= 25ms!)
         let ack = AckPayload {
             cumulative_acked_seq: 1,
-            largest_acked_seq: 10,
+            largest_acked_seq: 16,
             carrier_id: 201,
             rx_loss_ppm: 0,
             rx_goodput_bps: 12_000_000,
-            ranges: vec![(3, 10)],
+            ranges: vec![(3, 16)],
         };
         session.handle_ack(ack).await;
 
@@ -4618,5 +4624,44 @@ mod tests {
         drop(cli_streams);
         client.close();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn pulse_storm_degraded_udp_never_fails_over_to_slow_tcp() {
+        let (session, _, _) = LocaSession::new(
+            0x9904,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (udp_c, _udp_s) = MemCarrier::pair(401, CarrierKind::TurboUdp);
+        let (tcp_c, _tcp_s) = MemCarrier::pair(402, CarrierKind::StealthTcp);
+        session.attach_carrier(udp_c);
+        session.attach_carrier(tcp_c);
+
+        // Establish 150ms baseline, then hit a Nezha-style 1,100ms pulse wave (queue_delay > 85ms)
+        session.pool().record_rtt(401, Duration::from_millis(150));
+        session.pool().record_rtt(402, Duration::from_millis(160));
+        for _ in 0..25 {
+            session.pool().record_rtt(401, Duration::from_millis(1_100));
+            session.pool().record_rtt(402, Duration::from_millis(1_600));
+        }
+        let _ = session.pool().tick_health();
+
+        let snap = session.pool().snapshot();
+        let udp_m = snap.carriers.iter().find(|c| c.id == 401).unwrap();
+        assert_eq!(
+            udp_m.health,
+            crate::carrier::CarrierHealth::Degraded,
+            "high queue delay should classify UDP as Degraded (not Throttled)"
+        );
+        assert!(
+            !snap.udp_failover_active,
+            "Degraded UDP under high-RTT pulse wave must NEVER fail over to slow TCP!"
+        );
+        assert_eq!(snap.active_engine, "TurboUDP + TCP Warm");
+        assert_eq!(session.pool().active_udp_carrier_id(), Some(401));
+        assert!(session.pool().is_udp_healthy_for_retx(401));
+
+        session.close();
     }
 }
