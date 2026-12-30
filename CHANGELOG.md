@@ -17,6 +17,9 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
   - Upgraded [`deploy/loca-ctl.sh`](deploy/loca-ctl.sh) to auto-detect node role (`loca-relay` vs `loca-server`), read live binary version, support direct CLI subcommands (`status`, `relay-stats`, `leaks`, `probe`, `split-cmd`), provide a dedicated Relay VPS dashboard (live `c2s`/`s2c`/`s2c%`/`leak_blocks`, Shadowrocket block history, offline mapping editor, upstream RTT probe, lossless upgrade), and add a Main VPS Dual-VPS Split submenu (enable/switch mode/probe/clear split directly from SSH).
   - Added `loca-server` CLI split management flags (`--set-split-uplink`, `--set-split-vless-port`, `--set-split-cyl-port`, `--set-split-xhttp-mode`, `--clear-split`, `--print-split-cmd`, `--print-vless-uri`), Dual-VPS split reporting in `--panel-info`, and a one-click copyable `curl | bash` optimized-relay deploy command button in CathaysiaPanel (`panel_ui.html`).
 
+### Fixed
+- **CYL-Proto v2 Server Strict `ControlUplinkOnly` Downlink Isolation** (`crates/loca-proto/src/{scheduler.rs,session.rs}`): Passed `is_server` role into `SchedulerConfig` so server sessions never route Server→Client `P0/P1/P2` `StreamData`, hedged frames, or reverse/mirrored ACKs back over `ControlUplinkOnly` carriers (eliminating multi-MiB API/WebSocket downlink spills and `@cyl-ctrl` guard resets during rapid TikTok Live room switching).
+
 ---
 
 ## [2.3.0] - 2026-12-30

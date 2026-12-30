@@ -633,6 +633,7 @@ impl LocaSession {
             dead_timeout_ms: 6_000,
             tail_hedging: tuning.tail_hedging,
             max_hedge_ratio: 0.03,
+            is_server: role == SessionRole::Server,
         };
         let pool = Arc::new(CarrierPool::new(sched_cfg));
         let (inc_stream_tx, inc_stream_rx) = mpsc::channel(1024);
@@ -4884,18 +4885,75 @@ mod tests {
             "server must update carrier role via SessionCtrl wire announcement"
         );
 
-        // Verify scheduler strictly blocks P2 on ControlUplinkOnly while routing P0/ACKs through it
+        // Verify Client prefers ControlUplinkOnly for P0 uplink & ACKs, while Server NEVER
+        // spills P0, P1, P2 downlink data or reverse ACKs back onto ControlUplinkOnly!
         let p0_pick = client.pool().pick_carrier(Priority::P0, 128, None).unwrap();
-        assert_eq!(p0_pick.0, 99, "P0 must prefer ControlUplinkOnly carrier");
+        assert_eq!(p0_pick.0, 99, "Client P0 must prefer ControlUplinkOnly carrier");
         let ack_pick = client.pool().best_ack_carrier().unwrap();
-        assert_eq!(ack_pick.0, 99, "ACKs must prefer ControlUplinkOnly carrier");
-        for _ in 0..8 {
-            let p2_pick = server.pool().pick_carrier(Priority::P2, 1200, None).unwrap();
-            assert_ne!(
-                p2_pick.0, 99,
-                "Server P2 bulk downlink must NEVER spill onto ControlUplinkOnly carrier"
-            );
+        assert_eq!(ack_pick.0, 99, "Client ACKs must prefer ControlUplinkOnly carrier");
+        let srv_ack_pick = server.pool().best_ack_carrier().unwrap();
+        assert_ne!(
+            srv_ack_pick.0, 99,
+            "Server reverse ACKs must avoid ControlUplinkOnly when bidirectional carriers exist"
+        );
+        for prio in [Priority::P0, Priority::P1, Priority::P2] {
+            for _ in 0..8 {
+                let srv_pick = server.pool().pick_carrier(prio, 1200, None).unwrap();
+                assert_ne!(
+                    srv_pick.0, 99,
+                    "Server {prio:?} downlink must NEVER spill onto ControlUplinkOnly carrier"
+                );
+            }
         }
+
+        // Send 30 small P0 API/WebSocket-sized Server->Client responses across separate streams
+        // (simulating TikTok Live room switching + WS gift bursts) and verify ZERO downlink bytes
+        // leak onto ControlUplinkOnly carrier 99!
+        let ctrl_tx_before_p0 = server
+            .pool()
+            .snapshot()
+            .carriers
+            .iter()
+            .find(|c| c.id == 99)
+            .unwrap()
+            .tx_bytes;
+        let small_resp = vec![0x77u8; 8 * 1024]; // 8 KiB each = 240 KiB total P0 responses
+        for idx in 0..30u32 {
+            let mut sc = client
+                .open_tcp_stream(TargetAddr::Domain(format!("api-{idx}.example.com"), 443))
+                .await
+                .unwrap();
+            let mut ss = tokio::time::timeout(Duration::from_secs(3), inc_streams.recv())
+                .await
+                .expect("api stream timed out")
+                .unwrap()
+                .stream;
+            let payload = small_resp.clone();
+            let w = tokio::spawn(async move {
+                ss.write_all(&payload).await.unwrap();
+                ss.shutdown().await.unwrap();
+            });
+            let mut buf = Vec::with_capacity(small_resp.len());
+            tokio::time::timeout(Duration::from_secs(3), sc.read_to_end(&mut buf))
+                .await
+                .expect("api resp timed out")
+                .unwrap();
+            w.await.unwrap();
+            assert_eq!(buf.len(), small_resp.len());
+        }
+        let ctrl_tx_after_p0 = server
+            .pool()
+            .snapshot()
+            .carriers
+            .iter()
+            .find(|c| c.id == 99)
+            .unwrap()
+            .tx_bytes;
+        assert!(
+            ctrl_tx_after_p0.saturating_sub(ctrl_tx_before_p0) <= 2048,
+            "Server P0 API/WS responses leaked onto ControlUplinkOnly carrier: delta={}B",
+            ctrl_tx_after_p0.saturating_sub(ctrl_tx_before_p0)
+        );
 
         // Stream 1.5 MiB server->client downlink (1 MiB P1 + 512 KiB P2), then kill CN2 control
         // carrier mid-stream and stream another 512 KiB -> zero-disconnect automatic fallback!
@@ -4933,6 +4991,52 @@ mod tests {
         assert!(got[part1.len()..].iter().all(|&b| b == 0xA5));
 
         client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn server_control_uplink_only_never_starves_throttled_udp_when_no_primary_tcp() {
+        let (server, _, _) = LocaSession::new(
+            0x7202,
+            SessionRole::Server,
+            ProtocolTuning::preset_tiktok_live(),
+        );
+        let (ctrl_s, _ctrl_c) = MemCarrier::pair(99, CarrierKind::StealthTcp);
+        let (udp_s, _udp_c) = MemCarrier::pair(50, CarrierKind::TurboUdp);
+        server.attach_carrier(ctrl_s);
+        server.attach_carrier(udp_s);
+        server.pool().set_carrier_role(99, CarrierRole::ControlUplinkOnly);
+        server.pool().record_rtt(99, Duration::from_millis(180));
+        server.pool().record_rtt(50, Duration::from_millis(160));
+
+        // Drive TurboUdp into sustained Throttled state while ControlUplinkOnly TCP is the ONLY TCP
+        for _ in 0..40 {
+            server.pool().record_loss(50, 1200);
+        }
+        server.pool().tick_health();
+
+        let snap = server.pool().snapshot();
+        assert!(
+            !snap.udp_failover_active,
+            "ControlUplinkOnly TCP must never count as a failover TCP stripe"
+        );
+        assert!(
+            server
+                .pool()
+                .pick_race_partner(50, CarrierKind::TurboUdp, Priority::P0)
+                .is_none(),
+            "Server must never race P0 onto ControlUplinkOnly"
+        );
+        for prio in [Priority::P0, Priority::P1, Priority::P2] {
+            let picked = server
+                .pool()
+                .pick_carrier(prio, 1200, None)
+                .expect("TurboUdp must stay usable instead of starving when only ControlUplinkOnly TCP exists");
+            assert_eq!(
+                picked.0, 50,
+                "Server {prio:?} must use TurboUdp (50) and never spill onto ControlUplinkOnly (99)"
+            );
+        }
         server.close();
     }
 

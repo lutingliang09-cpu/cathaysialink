@@ -20,6 +20,10 @@ pub struct SchedulerConfig {
     pub tail_hedging: bool,
     /// Maximum fraction of frames allowed to be hedged (default 0.05 = 5%).
     pub max_hedge_ratio: f64,
+    /// True on server sessions so `CarrierRole::ControlUplinkOnly` never carries Server->Client
+    /// downlink StreamData (even P0 API/WebSocket/HTML responses) back through metered uplink relays.
+    #[serde(default)]
+    pub is_server: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -30,6 +34,7 @@ impl Default for SchedulerConfig {
             dead_timeout_ms: 6_000,
             tail_hedging: true,
             max_hedge_ratio: 0.03,
+            is_server: false,
         }
     }
 }
@@ -303,38 +308,57 @@ impl CarrierPool {
     }
 
     /// Prefer dedicated `ControlUplinkOnly` carrier (e.g., CN2/9929 asymmetric link) first for
-    /// ACK/WindowUpdate return, then the strictly LOWEST-RTT alive carrier (NEVER banishing ACKs
-    /// onto a 1,700ms TCP stripe when TurboUDP is running at 180ms!).
+    /// Client->Server ACK/WindowUpdate return, then the strictly LOWEST-RTT alive carrier (NEVER
+    /// banishing ACKs onto a 1,700ms TCP stripe when TurboUDP is running at 180ms!). On Server
+    /// sessions, skip `ControlUplinkOnly` whenever any bidirectional downlink carrier is alive so
+    /// even reverse ACKs/WindowUpdates avoid metered uplink relays.
     pub fn best_ack_carrier(&self) -> Option<(u32, CarrierKind, Arc<dyn Carrier>)> {
         let g = self.inner.read();
-        let ctrl_only = g
-            .slots
-            .values()
-            .filter(|s| {
-                s.role == CarrierRole::ControlUplinkOnly
-                    && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
-            })
-            .min_by(|a, b| {
-                let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
-                let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
-                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()));
-        if ctrl_only.is_some() {
-            return ctrl_only;
+        if !g.cfg.is_server {
+            let ctrl_only = g
+                .slots
+                .values()
+                .filter(|s| {
+                    s.role == CarrierRole::ControlUplinkOnly
+                        && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
+                })
+                .min_by(|a, b| {
+                    let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                    let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|s| (s.carrier.id(), s.carrier.kind(), s.carrier.clone()));
+            if ctrl_only.is_some() {
+                return ctrl_only;
+            }
         }
+        let server_skip_ctrl = g.cfg.is_server;
         g.slots
             .values()
             .filter(|s| {
-                !matches!(
-                    s.health,
-                    CarrierHealth::Dead | CarrierHealth::Draining | CarrierHealth::Throttled
-                )
+                !(server_skip_ctrl && s.role == CarrierRole::ControlUplinkOnly)
+                    && !matches!(
+                        s.health,
+                        CarrierHealth::Dead | CarrierHealth::Draining | CarrierHealth::Throttled
+                    )
             })
             .min_by(|a, b| {
                 let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
                 let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
                 ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| {
+                g.slots
+                    .values()
+                    .filter(|s| {
+                        !(server_skip_ctrl && s.role == CarrierRole::ControlUplinkOnly)
+                            && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
+                    })
+                    .min_by(|a, b| {
+                        let ra = a.carrier.transport_rtt_ms().unwrap_or_else(|| a.cc.srtt_ms());
+                        let rb = b.carrier.transport_rtt_ms().unwrap_or_else(|| b.cc.srtt_ms());
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
             })
             .or_else(|| {
                 g.slots
@@ -364,7 +388,8 @@ impl CarrierPool {
         g.slots
             .values()
             .filter(|s| {
-                s.carrier.id() != primary_id
+                !(g.cfg.is_server && s.role == CarrierRole::ControlUplinkOnly)
+                    && s.carrier.id() != primary_id
                     && s.carrier.kind() == want_kind
                     && !matches!(
                         s.health,
@@ -689,9 +714,10 @@ impl CarrierPool {
         g.slots
             .values()
             .filter(|s| {
-                let role_allows = match (s.role, priority) {
-                    (CarrierRole::ControlUplinkOnly, Priority::P1 | Priority::P2) => false,
-                    (CarrierRole::BulkDownlinkOnly, Priority::P0) => false,
+                let role_allows = match (s.role, priority, g.cfg.is_server) {
+                    (CarrierRole::ControlUplinkOnly, _, true) => false,
+                    (CarrierRole::ControlUplinkOnly, Priority::P1 | Priority::P2, false) => false,
+                    (CarrierRole::BulkDownlinkOnly, Priority::P0, _) => false,
                     _ => true,
                 };
                 role_allows
@@ -851,6 +877,7 @@ impl CarrierPool {
             });
             let has_healthy_tcp = g.slots.values().any(|s| {
                 s.carrier.kind() == CarrierKind::StealthTcp
+                    && s.role != CarrierRole::ControlUplinkOnly
                     && matches!(
                         s.health,
                         CarrierHealth::Active | CarrierHealth::Warming | CarrierHealth::Degraded
@@ -978,11 +1005,16 @@ impl CarrierPool {
             g.slots
                 .values()
                 .filter(|s| {
-                    // Keep ControlUplinkOnly strictly reserved for P0 signaling/ACKs so metered
-                    // CN2/9929 routes NEVER spill 1 MiB P1 Fast-Start or P2 bulk video!
-                    let role_allows = match (s.role, priority) {
-                        (CarrierRole::ControlUplinkOnly, Priority::P1 | Priority::P2) => false,
-                        (CarrierRole::BulkDownlinkOnly, Priority::P0) => false,
+                    // Enforce strict asymmetric separation:
+                    // - On Server (`is_server == true`), NEVER send Server->Client data/responses
+                    //   (even P0 HTML/JSON/WebSocket/TLS responses) back through `ControlUplinkOnly`,
+                    //   preventing downlink leaks and `@cyl-ctrl` guard resets on premium uplink VPSs!
+                    // - On Client (`is_server == false`), reserve `ControlUplinkOnly` strictly for
+                    //   P0 uplink signaling/ACKs so P1/P2 bulk uploads stay on bidirectional routes.
+                    let role_allows = match (s.role, priority, g.cfg.is_server) {
+                        (CarrierRole::ControlUplinkOnly, _, true) => false,
+                        (CarrierRole::ControlUplinkOnly, Priority::P1 | Priority::P2, false) => false,
+                        (CarrierRole::BulkDownlinkOnly, Priority::P0, _) => false,
                         _ => true,
                     };
                     role_allows
@@ -1007,9 +1039,9 @@ impl CarrierPool {
                 })
         };
 
-        // Phase 2 asymmetric split hook: when a dedicated ControlUplinkOnly carrier is attached
-        // (e.g., premium CN2/9929/CMIN2 link), route P0 control/signaling frames through it first.
-        if priority == Priority::P0 {
+        // Phase 2 asymmetric split hook: on Client sessions, route P0 uplink signaling/requests
+        // through the dedicated `ControlUplinkOnly` carrier (premium CN2/9929/CMIN2 link) first.
+        if !g.cfg.is_server && priority == Priority::P0 {
             if let Some(ctrl_only) = pick_best(&|s| {
                 s.role == CarrierRole::ControlUplinkOnly
                     && matches!(s.health, CarrierHealth::Active | CarrierHealth::Warming)
@@ -1054,6 +1086,7 @@ impl CarrierPool {
 
         let has_any_tcp = g.slots.values().any(|s| {
             s.carrier.kind() == CarrierKind::StealthTcp
+                && s.role != CarrierRole::ControlUplinkOnly
                 && !matches!(s.health, CarrierHealth::Dead | CarrierHealth::Draining)
         });
 
