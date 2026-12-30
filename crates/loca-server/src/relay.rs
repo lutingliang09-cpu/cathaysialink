@@ -695,7 +695,8 @@ pub async fn run_relay_mode(
         let guard_params = GuardParams::for_policy(spec.guard, max_s2c_kb_override);
         if let Some(gp) = guard_params {
             info!(
-                "CYL Dual-VPS Relay listening on {} -> {} [guard={}, grace={}KiB, max_debt={}KiB, tightened={}KiB]",
+                "CYL Dual-VPS Relay v{} listening on {} -> {} [guard={}, grace={}KiB, max_debt={}KiB, tightened={}KiB]",
+                env!("CARGO_PKG_VERSION"),
                 spec.listen,
                 spec.upstream,
                 spec.guard.as_str(),
@@ -705,8 +706,10 @@ pub async fn run_relay_mode(
             );
         } else {
             info!(
-                "CYL Dual-VPS Relay listening on {} -> {} [guard=none]",
-                spec.listen, spec.upstream
+                "CYL Dual-VPS Relay v{} listening on {} -> {} [guard=none]",
+                env!("CARGO_PKG_VERSION"),
+                spec.listen,
+                spec.upstream
             );
         }
 

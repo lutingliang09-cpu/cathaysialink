@@ -9,6 +9,16 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.4.0] - 2026-12-30
+
+### Added
+- **Dual-VPS Asymmetric Split Closed-Loop Installer, Operations Menu & CLI**:
+  - Upgraded [`deploy/install.sh`](deploy/install.sh) with interactive dual-role selection (`Role 1: Main Downlink Server` vs `Role 2: Optimized-Route Uplink Relay`), `--role main|relay`, `--relay-upstream <HOST>` shortcut, `--relay-max-s2c-kb`, `--relay-status-addr` (default `127.0.0.1:19100`), `--update-only` lossless upgrade, UFW auto-allow, `loca-ctl` installation on relay VPSs, automatic post-install upstream TCP RTT probing, and copy-paste main-VPS closing commands.
+  - Upgraded [`deploy/loca-ctl.sh`](deploy/loca-ctl.sh) to auto-detect node role (`loca-relay` vs `loca-server`), read live binary version, support direct CLI subcommands (`status`, `relay-stats`, `leaks`, `probe`, `split-cmd`), provide a dedicated Relay VPS dashboard (live `c2s`/`s2c`/`s2c%`/`leak_blocks`, Shadowrocket block history, offline mapping editor, upstream RTT probe, lossless upgrade), and add a Main VPS Dual-VPS Split submenu (enable/switch mode/probe/clear split directly from SSH).
+  - Added `loca-server` CLI split management flags (`--set-split-uplink`, `--set-split-vless-port`, `--set-split-cyl-port`, `--set-split-xhttp-mode`, `--clear-split`, `--print-split-cmd`, `--print-vless-uri`), Dual-VPS split reporting in `--panel-info`, and a one-click copyable `curl | bash` optimized-relay deploy command button in CathaysiaPanel (`panel_ui.html`).
+
+---
+
 ## [2.3.0] - 2026-12-30
 
 ### Added

@@ -114,6 +114,34 @@ struct Args {
     #[arg(long)]
     print_uri: bool,
 
+    /// Print the first active line's `vless://` share URI (including XHTTP split `downloadSettings` when configured) and exit
+    #[arg(long)]
+    print_vless_uri: bool,
+
+    /// Print Dual-VPS asymmetric split status and ready-to-run optimized relay VPS one-liner, then exit
+    #[arg(long)]
+    print_split_cmd: bool,
+
+    /// Configure Dual-VPS optimized uplink relay host (`DOMAIN` or `IP`) from CLI, save DB, and exit
+    #[arg(long = "set-split-uplink", value_name = "HOST")]
+    set_split_uplink: Option<String>,
+
+    /// Optional VLESS XHTTP uplink port on the relay VPS (paired with `--set-split-uplink`; defaults to `vless_port`)
+    #[arg(long = "set-split-vless-port", value_name = "PORT")]
+    set_split_vless_port: Option<u16>,
+
+    /// Optional CYL-Proto v2 control uplink port on the relay VPS (paired with `--set-split-uplink`; `0` disables CYL control split)
+    #[arg(long = "set-split-cyl-port", value_name = "PORT")]
+    set_split_cyl_port: Option<u16>,
+
+    /// Optional VLESS XHTTP uplink mode (`packet-up`, `stream-up`, or `auto`)
+    #[arg(long = "set-split-xhttp-mode", value_name = "MODE")]
+    set_split_xhttp_mode: Option<String>,
+
+    /// Disable Dual-VPS split (revert to single-VPS mode), save DB, and exit
+    #[arg(long)]
+    clear_split: bool,
+
     /// Run headless without starting the Panel HTTP Web UI
     #[arg(long)]
     no_panel: bool,
@@ -762,8 +790,25 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| args.data_dir.clone());
     std::fs::create_dir_all(&data_dir)?;
 
-    let is_oneshot_cli =
-        args.init || args.gen_config || args.panel_info || args.print_uri || args.reset_admin.is_some();
+    let is_oneshot_cli = args.init
+        || args.gen_config
+        || args.panel_info
+        || args.print_uri
+        || args.print_vless_uri
+        || args.print_split_cmd
+        || args.set_split_uplink.is_some()
+        || args.set_split_vless_port.is_some()
+        || args.set_split_cyl_port.is_some()
+        || args.set_split_xhttp_mode.is_some()
+        || args.clear_split
+        || args.reset_admin.is_some();
+    let requires_existing_db = !args.init && !args.gen_config && is_oneshot_cli;
+    if requires_existing_db && !db_path.exists() {
+        anyhow::bail!(
+            "Panel database not found at {} (check --data-dir or run with --init first)",
+            db_path.display()
+        );
+    }
     let log_dir = data_dir.join("logs");
     if !is_oneshot_cli {
         let _ = init_logging(
@@ -847,6 +892,87 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Handle `--clear-split` / `--set-split-uplink` / `--set-split-xhttp-mode`
+    if args.clear_split {
+        db.server.asymmetric_control_endpoint = None;
+        db.server.vless_uplink_host = None;
+        db.server.vless_uplink_port = None;
+        db.save_atomic(&db_path)?;
+        println!("Dual-VPS asymmetric split cleared (reverted to single-VPS mode).");
+        println!("Restart `loca-server` (or let panel reload) to broadcast updated subscriptions.");
+        return Ok(());
+    }
+    if args.set_split_uplink.is_some()
+        || args.set_split_vless_port.is_some()
+        || args.set_split_cyl_port.is_some()
+        || args.set_split_xhttp_mode.is_some()
+    {
+        if let Some(raw_host) = args.set_split_uplink.as_deref() {
+            let clean = parse_clean_split_host(raw_host)?;
+            db.server.vless_uplink_host = Some(clean.clone());
+            if let Some(vp) = args.set_split_vless_port {
+                db.server.vless_uplink_port = (vp > 0).then_some(vp);
+            }
+            let cyl_port = args
+                .set_split_cyl_port
+                .unwrap_or(db.server.loca_tcp_port);
+            if cyl_port == 0 {
+                db.server.asymmetric_control_endpoint = None;
+            } else {
+                db.server.asymmetric_control_endpoint = Some(fmt_host_port_cli(&clean, cyl_port));
+            }
+        } else {
+            if let Some(vp) = args.set_split_vless_port {
+                db.server.vless_uplink_port = (vp > 0).then_some(vp);
+            }
+            if let Some(cyl_port) = args.set_split_cyl_port {
+                if cyl_port == 0 {
+                    db.server.asymmetric_control_endpoint = None;
+                } else {
+                    let base_host = db
+                        .server
+                        .vless_uplink_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            db.server
+                                .asymmetric_control_endpoint
+                                .as_deref()
+                                .map(extract_host_only_cli)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--set-split-cyl-port requires an existing uplink host or --set-split-uplink <HOST>"
+                            )
+                        })?;
+                    db.server.asymmetric_control_endpoint =
+                        Some(fmt_host_port_cli(&base_host, cyl_port));
+                }
+            }
+        }
+        if let Some(mode) = args.set_split_xhttp_mode.as_deref() {
+            db.server.vless_xhttp_mode = match mode.trim() {
+                "stream-up" => "stream-up".into(),
+                "auto" => "auto".into(),
+                "packet-up" => "packet-up".into(),
+                other => anyhow::bail!(
+                    "Invalid --set-split-xhttp-mode '{other}'; expected packet-up, stream-up, or auto"
+                ),
+            };
+        }
+        db.save_atomic(&db_path)?;
+        print_dual_vps_split_summary(&db);
+        return Ok(());
+    }
+
+    if args.print_split_cmd {
+        print_dual_vps_split_summary(&db);
+        return Ok(());
+    }
+
     if dirty {
         db.save_atomic(&db_path)?;
     }
@@ -884,6 +1010,42 @@ async fn main() -> anyhow::Result<()> {
             "Ports     : LocaProto TCP/UDP :{} | VLESS TCP :{} | Hy2 UDP :{}",
             db.server.loca_tcp_port, db.server.vless_port, db.server.hy2_port
         );
+        if let Some(up_host) = db
+            .server
+            .vless_uplink_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let up_port = db.server.vless_uplink_port.unwrap_or(db.server.vless_port);
+            let mode = match db.server.vless_xhttp_mode.trim() {
+                "stream-up" => "stream-up",
+                "auto" => "auto",
+                _ => "packet-up",
+            };
+            println!(
+                "Dual-VPS  : ENABLED | VLESS Uplink {}:{} ({}) -> Downlink {}:{} | CYL Ctrl {}",
+                up_host,
+                up_port,
+                mode,
+                db.effective_host(),
+                db.server.vless_port,
+                db.server
+                    .asymmetric_control_endpoint
+                    .as_deref()
+                    .unwrap_or("(single-VPS)")
+            );
+        } else if let Some(ctrl) = db
+            .server
+            .asymmetric_control_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            println!("Dual-VPS  : CYL Ctrl ONLY -> {ctrl} (VLESS single-VPS)");
+        } else {
+            println!("Dual-VPS  : Single-VPS mode (not split)");
+        }
         println!("Lines ({}):", db.lines.len());
         for l in &db.lines {
             println!(
@@ -908,6 +1070,21 @@ async fn main() -> anyhow::Result<()> {
             .or_else(|| db.lines.first())
             .ok_or_else(|| anyhow::anyhow!("no country lines configured"))?;
         println!("{}", db.build_loca_uri(line)?);
+        return Ok(());
+    }
+
+    if args.print_vless_uri {
+        let now = unix_now_secs();
+        let line = db
+            .lines
+            .iter()
+            .find(|l| l.evaluate_status(now) == TenantStatus::Active)
+            .or_else(|| db.lines.first())
+            .ok_or_else(|| anyhow::anyhow!("no country lines configured"))?;
+        let uri = db
+            .build_vless_uri(line)
+            .ok_or_else(|| anyhow::anyhow!("VLESS+XHTTP+REALITY is disabled or missing keys"))?;
+        println!("{uri}");
         return Ok(());
     }
 
@@ -1443,6 +1620,128 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_clean_split_host(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let clean = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        anyhow::bail!("--set-split-uplink host must not be empty");
+    }
+    if clean.chars().any(char::is_whitespace) {
+        anyhow::bail!("--set-split-uplink host '{raw}' must not contain whitespace");
+    }
+    if clean.contains(':') && clean.parse::<std::net::Ipv6Addr>().is_err() {
+        anyhow::bail!(
+            "--set-split-uplink expects a bare hostname or IP (without :port), got '{raw}'; pass ports via --set-split-vless-port / --set-split-cyl-port"
+        );
+    }
+    Ok(clean.to_string())
+}
+
+fn extract_host_only_cli(ep: &str) -> String {
+    let s = ep.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((h, _)) = rest.split_once(']') {
+            return h.to_string();
+        }
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return s.to_string();
+    }
+    s.rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| s.to_string())
+}
+
+fn fmt_host_port_cli(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn extract_port_from_endpoint(ep: &str, default_port: u16) -> u16 {
+    let s = ep.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((_, p)) = rest.split_once("]:") {
+            if let Ok(port) = p.parse::<u16>() {
+                if port > 0 {
+                    return port;
+                }
+            }
+        }
+        return default_port;
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return default_port;
+    }
+    s.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(default_port)
+}
+
+fn build_relay_install_oneliner(db: &PanelDb) -> String {
+    let dl_host = db.effective_host();
+    let vless_up_port = db.server.vless_uplink_port.unwrap_or(db.server.vless_port);
+    let ctrl_port = db
+        .server
+        .asymmetric_control_endpoint
+        .as_deref()
+        .map(|ep| extract_port_from_endpoint(ep, db.server.loca_tcp_port))
+        .unwrap_or(db.server.loca_tcp_port);
+    let cyl_map = format!(
+        "0.0.0.0:{}={}@cyl-ctrl",
+        ctrl_port,
+        fmt_host_port_cli(&dl_host, db.server.loca_tcp_port)
+    );
+    let vless_map = format!(
+        "0.0.0.0:{}={}@xhttp-uplink",
+        vless_up_port,
+        fmt_host_port_cli(&dl_host, db.server.vless_port)
+    );
+    format!(
+        "curl -fsSL https://raw.githubusercontent.com/lutingliang09-cpu/cathaysialink/main/deploy/install.sh | bash -s -- --non-interactive --relay-map {} --relay-map {}",
+        shell_single_quote(&cyl_map),
+        shell_single_quote(&vless_map),
+    )
+}
+
+fn print_dual_vps_split_summary(db: &PanelDb) {
+    let dl_host = db.effective_host();
+    let mode = match db.server.vless_xhttp_mode.trim() {
+        "stream-up" => "stream-up",
+        "auto" => "auto",
+        _ => "packet-up",
+    };
+    println!("================================================================");
+    println!("  CathaysiaLink 双机上下行分离状态");
+    println!("================================================================");
+    println!("  主落地(下行)主机 : {dl_host} (CYL :{} | VLESS :{})", db.server.loca_tcp_port, db.server.vless_port);
+    println!(
+        "  CYL 控制上行     : {}",
+        db.server
+            .asymmetric_control_endpoint
+            .as_deref()
+            .unwrap_or("(未启用，走单机)")
+    );
+    if let Some(up) = db.server.vless_uplink_host.as_deref().filter(|s| !s.trim().is_empty()) {
+        let up_port = db.server.vless_uplink_port.unwrap_or(db.server.vless_port);
+        println!("  VLESS XHTTP 上行 : {} ({mode})", fmt_host_port_cli(up, up_port));
+    } else {
+        println!("  VLESS XHTTP 上行 : (未启用，走单机)");
+    }
+    println!();
+    println!("  优化线中转机一键部署命令（在精品 CN2/9929/CMIN2 VPS 上直接粘贴执行）：");
+    println!("  {}", build_relay_install_oneliner(db));
+    println!("================================================================");
+}
+
 #[cfg(test)]
 mod dns_cache_tests {
     use super::*;
@@ -1497,5 +1796,31 @@ mod dns_cache_tests {
             TenantStatus::from_code(TenantStatus::DeviceLimitExceeded as u8),
             Some(TenantStatus::DeviceLimitExceeded)
         );
+    }
+
+    #[test]
+    fn dual_vps_split_cli_helpers_handle_ipv4_ipv6_and_custom_ports() {
+        assert_eq!(fmt_host_port_cli("datalixde.cathaysiacloud.pro", 8443), "datalixde.cathaysiacloud.pro:8443");
+        assert_eq!(fmt_host_port_cli("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(fmt_host_port_cli("[2001:db8::1]", 443), "[2001:db8::1]:443");
+
+        assert_eq!(parse_clean_split_host("191.40.26.104").unwrap(), "191.40.26.104");
+        assert_eq!(parse_clean_split_host("[2001:db8::1]").unwrap(), "2001:db8::1");
+        assert!(parse_clean_split_host("191.40.26.104:443").is_err());
+
+        assert_eq!(extract_port_from_endpoint("191.40.26.104:2443", 443), 2443);
+        assert_eq!(extract_port_from_endpoint("[2001:db8::1]:3443", 443), 3443);
+        assert_eq!(extract_port_from_endpoint("2001:db8::1", 443), 443);
+        assert_eq!(extract_port_from_endpoint("191.40.26.104:0", 443), 443);
+
+        let (mut db, _) = PanelDb::init_default("45.90.99.38".into());
+        db.server.camo_mode = "own_cert".into();
+        db.server.domain = Some("datalixde.cathaysiacloud.pro".into());
+        db.server.asymmetric_control_endpoint = Some("191.40.26.104:443".into());
+        db.server.vless_uplink_host = Some("191.40.26.104".into());
+        db.server.vless_uplink_port = Some(9443);
+        let cmd = build_relay_install_oneliner(&db);
+        assert!(cmd.contains("--relay-map '0.0.0.0:443=datalixde.cathaysiacloud.pro:443@cyl-ctrl'"));
+        assert!(cmd.contains("--relay-map '0.0.0.0:9443=datalixde.cathaysiacloud.pro:8443@xhttp-uplink'"));
     }
 }
