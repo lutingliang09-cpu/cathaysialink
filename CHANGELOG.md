@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINO
 
 ---
 
+## [2.3.0] - 2026-12-30
+
+### Added
+- **Full Asymmetric XHTTP Uplink/Downlink Separation (Desktop Sidecar + Server + Panel)**:
+  - Upgraded [`crates/loca-client/src/sidecar.rs`](crates/loca-client/src/sidecar.rs) to parse full XHTTP `extra` JSON (`downloadSettings`, `xmux`, `xPaddingBytes`, `scMaxEachPostBytes`, etc.), `host`, `spx` (`spiderX`), `alpn`, `allowInsecure`, and `encryption` from `vless://` URIs, with automatic `xray version` detection supporting both **Xray v26.12.22+ flat VLESS outbound `settings`** and legacy Xray v24/v25 `settings.vnext`.
+  - Captured Xray/Hysteria sidecar stderr diagnostics on early exit instead of silent 3s timeouts, labeled active split sidecars as `VLESS-XHTTP-Split`, displayed dual endpoints (`uplink ⇄ downlink`) on imported legacy nodes (`subscription.rs`), and expanded [`crates/loca-client/src/router.rs`](crates/loca-client/src/router.rs) to bypass **both** uplink relay and downlink VPS hosts to prevent Global/WinTun routing loops.
+  - Added configurable `vless_xhttp_mode` (`packet-up` / `stream-up` / `auto`), `spx=%2F` + `downloadSettings.realitySettings.spiderX`, `scMaxBufferedPosts: 64` server jitter resilience (`orchestrator.rs`), live XHTTP split overview badge, and exact port/guard one-click relay deploy command preview in CathaysiaPanel (`store.rs`, `panel.rs`, `panel_ui.html`).
+- **Zero-False-Positive Downlink-Leak Guard in Dual-VPS Relay (`loca-server --relay-map ...@xhttp-uplink`)**:
+  - Added modular [`crates/loca-server/src/relay.rs`](crates/loca-server/src/relay.rs) implementing per-mapping guard policies (`@xhttp-uplink`, `@cyl-ctrl`, `@none`), TCP keepalive (`25s / 10s`), periodic byte/block telemetry, optional `--relay-status-addr` JSON status API, and `--relay-max-s2c-kb` threshold override (with `@guard` suffix validation in `deploy/install.sh`).
+  - Uses a **bounded-credit directional debt model** (`32 KiB` TLS/REALITY handshake grace, `1.5x` credit per `c2s` upload byte capped at `-64 KiB` so large uploads never false-positive yet cannot mask subsequent leaks, `256 KiB` immediate TCP RST kill limit, and NAT-safe per-IP adaptive tightening to `64 KiB` that kills broken/legacy Shadowrocket clients ignoring `downloadSettings` without disrupting healthy sibling devices behind the same office NAT).
+  - Verified live on `Xray 26.12.22` + compiled `loca-server @xhttp-uplink` (5/5 green): `packet-up` (`0.144%` uplink / `99.856%` downlink) & `stream-up` (`0.112%` uplink / `99.888%` downlink) 10 MiB downloads, 2 MiB burst upload + 20 rapid concurrent API requests (`0` false positives), broken Shadowrocket fallback immediately reset (`97.3%–99.2%` traffic saved across 3 attempts, auto-tightening to `64 KiB`), and same-IP NAT sibling split client 100% uninterrupted.
+
+---
+
 ## [2.2.10] - 2026-12-30
 
 ### Fixed

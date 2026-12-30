@@ -22,7 +22,10 @@ pub use router::{
     cn_cidr_range_count, is_cn_ipv4, RouteAction, RouteDecision, RouteTestResult, Router,
     RoutingPreset, RoutingRules,
 };
-pub use sidecar::{sidecar_availability, start_sidecar_for_uri, SidecarHandle};
+pub use sidecar::{
+    build_xray_client_json, build_xray_client_json_with_schema, extract_vless_split_info,
+    sidecar_availability, start_sidecar_for_uri, SidecarHandle, VlessSplitInfo,
+};
 pub use subscription::{
     fetch_team_subscription, parse_legacy_uri, LegacyNode, TeamSubscription,
 };

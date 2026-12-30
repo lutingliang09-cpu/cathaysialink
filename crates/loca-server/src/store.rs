@@ -174,6 +174,16 @@ pub struct GlobalServerSettings {
     /// Optional port on `vless_uplink_host` (defaults to `vless_port` when `None`).
     #[serde(default)]
     pub vless_uplink_port: Option<u16>,
+
+    /// XHTTP uplink mode used when Dual-VPS asymmetric split (`vless_uplink_host`) is enabled:
+    /// `"packet-up"` (default, universal Shadowrocket/Happ/CDN), `"stream-up"` (lowest latency
+    /// over direct L4 TCP relay), or `"auto"`.
+    #[serde(default = "default_vless_xhttp_mode")]
+    pub vless_xhttp_mode: String,
+}
+
+fn default_vless_xhttp_mode() -> String {
+    "packet-up".into()
 }
 
 impl Default for GlobalServerSettings {
@@ -217,6 +227,7 @@ impl Default for GlobalServerSettings {
             asymmetric_control_endpoint: None,
             vless_uplink_host: None,
             vless_uplink_port: None,
+            vless_xhttp_mode: default_vless_xhttp_mode(),
         }
     }
 }
@@ -548,9 +559,18 @@ impl PanelDb {
             .filter(|s| !s.is_empty())
         {
             let uplink_port = self.server.vless_uplink_port.unwrap_or(self.server.vless_port);
+            let split_mode = match self.server.vless_xhttp_mode.trim() {
+                "stream-up" => "stream-up",
+                "auto" => "auto",
+                _ => "packet-up",
+            };
+            let dl_addr_clean = downlink_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
             let extra_json = serde_json::json!({
                 "downloadSettings": {
-                    "address": downlink_host,
+                    "address": dl_addr_clean,
                     "port": self.server.vless_port,
                     "network": "xhttp",
                     "security": "reality",
@@ -559,6 +579,7 @@ impl PanelDb {
                         "fingerprint": "chrome",
                         "publicKey": self.server.vless_public_key,
                         "shortId": self.server.vless_short_id,
+                        "spiderX": "/",
                     },
                     "xhttpSettings": {
                         "path": self.server.vless_xhttp_path,
@@ -568,7 +589,7 @@ impl PanelDb {
             });
             let extra_enc = urlencoding_component(&extra_json.to_string());
             Some(format!(
-                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&path={}&mode=packet-up&extra={}#{}",
+                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&spx=%2F&type=xhttp&path={}&mode={}&extra={}#{}",
                 line.vless_uuid,
                 fmt_uri_host(uplink_host),
                 uplink_port,
@@ -576,12 +597,13 @@ impl PanelDb {
                 self.server.vless_public_key,
                 self.server.vless_short_id,
                 path,
+                split_mode,
                 extra_enc,
                 label,
             ))
         } else {
             Some(format!(
-                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&path={}&mode=auto#{}",
+                "vless://{}@{}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&spx=%2F&type=xhttp&path={}&mode=auto#{}",
                 line.vless_uuid,
                 fmt_uri_host(&downlink_host),
                 self.server.vless_port,
@@ -801,9 +823,19 @@ mod tests {
             "test-pubkey-123"
         );
         assert_eq!(
+            extra_json["downloadSettings"]["realitySettings"]["spiderX"],
+            "/"
+        );
+        assert_eq!(
             extra_json["downloadSettings"]["xhttpSettings"]["path"],
             "/xhttp-path"
         );
+
+        // Configurable stream-up mode for direct L4 CN2/9929 relays
+        db.server.vless_xhttp_mode = "stream-up".into();
+        let stream_up_uri = db.build_vless_uri(&line).expect("stream-up uri");
+        assert!(stream_up_uri.contains("mode=stream-up"));
+        assert!(stream_up_uri.contains("spx=%2F"));
 
         // CYL-Proto v2 URI propagates ctrl=cn2.example.com:443 cleanly
         let loca_uri = db.build_loca_uri(&line).expect("loca uri");

@@ -91,6 +91,27 @@ pub fn parse_legacy_uri(uri: &str) -> anyhow::Result<LegacyNode> {
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("节点链接缺少服务器地址"))?;
     let port = parsed.port().unwrap_or(443);
+    let fmt_ep = |h: &str, p: u16| -> String {
+        let clean = h.trim_start_matches('[').trim_end_matches(']');
+        if clean.contains(':') {
+            format!("[{clean}]:{p}")
+        } else {
+            format!("{clean}:{p}")
+        }
+    };
+    let server_display = if protocol == "vless" {
+        if let Some(split) = crate::sidecar::extract_vless_split_info(&parsed) {
+            if let (Some(dl_h), Some(dl_p)) = (split.downlink_host, split.downlink_port) {
+                format!("{} ⇄ {}", fmt_ep(host, port), fmt_ep(&dl_h, dl_p))
+            } else {
+                fmt_ep(host, port)
+            }
+        } else {
+            fmt_ep(host, port)
+        }
+    } else {
+        fmt_ep(host, port)
+    };
     let frag = parsed
         .fragment()
         .map(|f| url_decode(f))
@@ -107,7 +128,7 @@ pub fn parse_legacy_uri(uri: &str) -> anyhow::Result<LegacyNode> {
         id,
         name: frag,
         protocol: protocol.into(),
-        server_display: format!("{host}:{port}"),
+        server_display,
         raw_uri: trimmed.to_string(),
     })
 }

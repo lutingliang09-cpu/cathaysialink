@@ -694,7 +694,9 @@ pub fn build_xray_config_json(db: &PanelDb) -> serde_json::Value {
                     "security": "reality",
                     "xhttpSettings": {
                         "mode": "auto",
-                        "path": db.server.vless_xhttp_path
+                        "path": db.server.vless_xhttp_path,
+                        "scMaxEachPostBytes": 1_000_000,
+                        "scMaxBufferedPosts": 64
                     },
                     "realitySettings": {
                         "show": false,

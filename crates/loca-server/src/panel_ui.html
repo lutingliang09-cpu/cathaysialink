@@ -298,7 +298,7 @@
 
 <div id="loginView">
   <div class="login-card">
-    <div class="login-logo">⚡ CathaysiaPanel <span class="badge badge-blue">CYL v2.2</span></div>
+    <div class="login-logo">⚡ CathaysiaPanel <span class="badge badge-blue">CYL v2.3</span></div>
     <div class="login-sub">CathaysiaLink 多国家跨境专线 · 统一编排 CYL-Proto + VLESS + Hysteria2</div>
     <div class="field">
       <label>管理员账号</label>
@@ -317,7 +317,7 @@
   <header>
     <div class="brand">
       ⚡ CathaysiaPanel
-      <span class="badge badge-blue">CathaysiaLink v2.2</span>
+      <span class="badge badge-blue">CathaysiaLink v2.3</span>
       <span id="hdrHost" class="badge badge-gray"></span>
     </div>
     <div class="nav-tabs">
@@ -402,7 +402,7 @@
           <div class="field"><label>自定义订阅外部 URL 前缀（选填）</label><input id="setSubBase" placeholder="例如 https://sub.yourdomain.com:20530" /></div>
         </div>
         <div class="row2">
-          <div class="field"><label>强制桌面端最低版本（选填，留空跟随 GitHub）</label><input id="setMinClientVer" placeholder="例如 2.2.10" /></div>
+          <div class="field"><label>强制桌面端最低版本（选填，留空跟随 GitHub）</label><input id="setMinClientVer" placeholder="例如 2.3.0" /></div>
           <div></div>
         </div>
       </div>
@@ -410,15 +410,25 @@
       <div class="settings-card">
         <h3>🔀 双机上下行分离（精品 CN2 / 9929 上行控制 + 本机大流量下行）</h3>
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-          留空即保持单机模式。填入低丢包精品中转机后，控制信令与上行（约 2%~5% 流量）走精品路由，95%+ 下行视频与数据直出本机。
+          留空即保持单机模式。填入低丢包精品中转机后，控制信令与上行（约 0.1%~5% 流量）走精品路由，95%+ 下行视频与数据直出本机；中转端开启 <code>@xhttp-uplink</code> 防泄漏熔断后，若旧版 Shadowrocket 忽略下行分离并试图全量走优化线，将按方向净赤字立即断开且不误伤正常大上传。
         </div>
-        <div class="row3">
+        <div class="row2">
           <div class="field">
             <label>CYL v2 控制上行端点（host:port，选填）</label>
             <input id="setCtrlEndpoint" placeholder="如 cn2.example.com:443" />
           </div>
           <div class="field">
-            <label>VLESS XHTTP 上行中转主机（Shadowrocket/Happ）</label>
+            <label>VLESS XHTTP 上行模式（双机分流时生效）</label>
+            <select id="setVlessXhttpMode">
+              <option value="packet-up">packet-up（最稳兼容 Shadowrocket/Happ/CDN）</option>
+              <option value="stream-up">stream-up（直连中转最低延迟）</option>
+              <option value="auto">auto（客户端自动协商）</option>
+            </select>
+          </div>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label>VLESS XHTTP 上行中转主机（Shadowrocket/Happ/桌面端热备）</label>
             <input id="setVlessUpHost" placeholder="如 cn2.example.com" />
           </div>
           <div class="field">
@@ -731,6 +741,9 @@ function renderOverview(ov) {
     pills.push(`<span class="badge badge-green">🛡️ Xray VLESS+XHTTP+REALITY · TCP :${ov.vless_port}</span>`);
   } else {
     pills.push(`<span class="badge ${ov.engines.xray_installed ? 'badge-amber' : 'badge-gray'}">Xray ${ov.engines.xray_installed ? '已停用' : '未安装'}</span>`);
+  }
+  if (ov.vless_xhttp_split_active && ov.vless_uplink_display) {
+    pills.push(`<span class="badge badge-green">🔀 XHTTP 上下行分离 · 上行 ${esc(ov.vless_uplink_display)}</span>`);
   }
   if (ov.engines.hy2_running) {
     pills.push(`<span class="badge badge-green">🚀 Hysteria2 端口跳跃 · UDP :${ov.hy2_port}</span>`);
@@ -1073,6 +1086,7 @@ async function loadSettings() {
   document.getElementById('setCtrlEndpoint').value = s.server.asymmetric_control_endpoint || '';
   document.getElementById('setVlessUpHost').value = s.server.vless_uplink_host || '';
   document.getElementById('setVlessUpPort').value = s.server.vless_uplink_port || '';
+  document.getElementById('setVlessXhttpMode').value = s.server.vless_xhttp_mode || 'packet-up';
   document.getElementById('setVlessEn').value = String(s.server.vless_enabled);
   document.getElementById('setVlessPort').value = s.server.vless_port;
   document.getElementById('setVlessSni').value = s.server.vless_sni;
@@ -1080,9 +1094,22 @@ async function loadSettings() {
   document.getElementById('setHy2Port').value = s.server.hy2_port;
   document.getElementById('setHy2Hop').value = fmtRange(s.server.hy2_hop_range);
   document.getElementById('setHy2Sni').value = s.server.hy2_sni;
-  const host = s.server.domain || s.public_host || '<本机域名或IP>';
+  const fmtHp = (h, p) => {
+    const clean = (h || '').trim().replace(/^\[|\]$/g, '');
+    return clean.includes(':') ? `[${clean}]:${p}` : `${clean}:${p}`;
+  };
+  const host = (s.server.camo_mode === 'own_cert' && s.server.domain)
+    ? s.server.domain
+    : (s.public_host || '<本机域名或IP>');
+  const vlessUpPort = s.server.vless_uplink_port || s.server.vless_port;
+  let ctrlPort = s.server.loca_tcp_port;
+  const ctrlRaw = (s.server.asymmetric_control_endpoint || '').trim();
+  if (ctrlRaw) {
+    const m = ctrlRaw.match(/^(?:\[[^\]]+\]|[^:]+):(\d+)$/);
+    if (m) ctrlPort = parseInt(m[1], 10) || ctrlPort;
+  }
   document.getElementById('relayCmdPreview').textContent =
-    `精品上行中转机一键部署示例：bash install.sh --relay-map 0.0.0.0:${s.server.loca_tcp_port}=${host}:${s.server.loca_tcp_port} --relay-map 0.0.0.0:${s.server.vless_port}=${host}:${s.server.vless_port}`;
+    `精品上行中转机一键部署示例：bash install.sh --relay-map 0.0.0.0:${ctrlPort}=${fmtHp(host, s.server.loca_tcp_port)}@cyl-ctrl --relay-map 0.0.0.0:${vlessUpPort}=${fmtHp(host, s.server.vless_port)}@xhttp-uplink`;
 }
 
 async function saveSettings() {
@@ -1102,6 +1129,7 @@ async function saveSettings() {
     asymmetric_control_endpoint: document.getElementById('setCtrlEndpoint').value.trim(),
     vless_uplink_host: document.getElementById('setVlessUpHost').value.trim(),
     vless_uplink_port: (upPortVal >= 1 && upPortVal <= 65535) ? upPortVal : 0,
+    vless_xhttp_mode: document.getElementById('setVlessXhttpMode').value || 'packet-up',
     vless_enabled: document.getElementById('setVlessEn').value === 'true',
     vless_port: parseInt(document.getElementById('setVlessPort').value, 10) || 8443,
     vless_sni: document.getElementById('setVlessSni').value.trim(),
@@ -1113,6 +1141,7 @@ async function saveSettings() {
   };
   await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(payload) });
   toast('全局设置已保存，三协议内核与端口跳跃已同步！');
+  loadSettings();
   refreshAll();
 }
 

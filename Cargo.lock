@@ -875,7 +875,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "loca-bench"
-version = "2.2.10"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "loca-client"
-version = "2.2.10"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "loca-proto"
-version = "2.2.10"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "loca-server"
-version = "2.2.10"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -963,6 +963,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2 0.5.10",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -973,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "loca-transport"
-version = "2.2.10"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

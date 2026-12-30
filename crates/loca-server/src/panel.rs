@@ -282,6 +282,8 @@ struct OverviewResp {
     loca_udp_port: u16,
     vless_port: u16,
     hy2_port: u16,
+    vless_xhttp_split_active: bool,
+    vless_uplink_display: Option<String>,
     public_host: String,
     total_lines: usize,
     active_lines: usize,
@@ -320,6 +322,23 @@ async fn api_overview(
             _ => {}
         }
     }
+    let vless_uplink_display = db
+        .server
+        .vless_uplink_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| {
+            let mode = match db.server.vless_xhttp_mode.trim() {
+                "stream-up" => "stream-up",
+                "auto" => "auto",
+                _ => "packet-up",
+            };
+            format!(
+                "{h}:{} ({mode})",
+                db.server.vless_uplink_port.unwrap_or(db.server.vless_port)
+            )
+        });
     Ok(Json(OverviewResp {
         system: read_system_metrics(),
         engines: state.orchestrator.status(),
@@ -328,6 +347,8 @@ async fn api_overview(
         loca_udp_port: db.server.loca_udp_port,
         vless_port: db.server.vless_port,
         hy2_port: db.server.hy2_port,
+        vless_xhttp_split_active: vless_uplink_display.is_some(),
+        vless_uplink_display,
         public_host: db.effective_host(),
         total_lines,
         active_lines,
@@ -636,6 +657,7 @@ struct UpdateSettingsReq {
     vless_uplink_host: Option<String>,
     /// `Some(0)` explicitly clears the custom uplink port back to default (`None`).
     vless_uplink_port: Option<u16>,
+    vless_xhttp_mode: Option<String>,
 }
 
 async fn api_update_settings(
@@ -732,6 +754,13 @@ async fn api_update_settings(
         }
         if let Some(up_port) = req.vless_uplink_port {
             db.server.vless_uplink_port = (up_port > 0).then_some(up_port);
+        }
+        if let Some(mode) = req.vless_xhttp_mode {
+            db.server.vless_xhttp_mode = match mode.trim() {
+                "stream-up" => "stream-up".into(),
+                "auto" => "auto".into(),
+                _ => "packet-up".into(),
+            };
         }
         state.orchestrator.ensure_crypto_materials(&mut db);
         db.save_atomic(&state.db_path)

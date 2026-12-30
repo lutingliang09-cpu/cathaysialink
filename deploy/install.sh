@@ -289,8 +289,8 @@ cleanup_3xui
 # Lightweight Dual-VPS Uplink/Control Relay installation path (no panel / no DB / no sidecars)
 if [[ ${#RELAY_MAPS[@]} -gt 0 ]]; then
   for m in "${RELAY_MAPS[@]}"; do
-    if [[ ! "${m}" =~ ^[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}=[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}$ ]]; then
-      log_err "非法的 --relay-map 参数: '${m}'（格式须为 HOST:PORT=UPSTREAM:PORT，禁止空格、换行或特殊符号）"
+    if [[ ! "${m}" =~ ^[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}=[A-Za-z0-9._\[\]:-]+:[0-9]{1,5}(@(xhttp-uplink|xhttp|uplink|guard|cyl-ctrl|ctrl|control|none|off|raw))?$ ]]; then
+      log_err "非法的 --relay-map 参数: '${m}'（格式须为 HOST:PORT=UPSTREAM:PORT[@xhttp-uplink|@cyl-ctrl|@none]，禁止空格、换行或特殊符号）"
       exit 1
     fi
   done

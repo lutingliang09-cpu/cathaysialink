@@ -380,21 +380,62 @@ pub fn is_cn_ipv4(ip: Ipv4Addr) -> bool {
 /// Live hot-reloadable V2rayN-grade split router with atomic direct/proxy hit counters.
 pub struct Router {
     rules: RwLock<RoutingRules>,
-    vps_host: String,
+    vps_hosts: Vec<String>,
     direct_hits: AtomicU64,
     proxy_hits: AtomicU64,
 }
 
+fn normalize_bypass_host(raw: &str) -> Option<String> {
+    let h = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        let canon = match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        };
+        return Some(canon.to_string());
+    }
+    Some(h)
+}
+
 impl Router {
     pub fn new(rules: RoutingRules, vps_host: String) -> Self {
+        Self::new_with_vps_hosts(rules, vec![vps_host])
+    }
+
+    /// Create a router that bypasses multiple proxy infrastructure hosts (e.g., both the CN2 uplink
+    /// relay host and the main downlink VPS host in Dual-VPS asymmetric split mode) to prevent loops.
+    pub fn new_with_vps_hosts(rules: RoutingRules, vps_hosts: Vec<String>) -> Self {
         // Warm up static CN CIDR table on creation so first packet lookup takes ~30ns
         let _ = cn_ipv4_ranges();
+        let mut normalized = Vec::new();
+        for h in vps_hosts {
+            if let Some(clean) = normalize_bypass_host(&h) {
+                if !normalized.contains(&clean) {
+                    normalized.push(clean);
+                }
+            }
+        }
         Self {
             rules: RwLock::new(rules),
-            vps_host: vps_host.to_ascii_lowercase(),
+            vps_hosts: normalized,
             direct_hits: AtomicU64::new(0),
             proxy_hits: AtomicU64::new(0),
         }
+    }
+
+    fn is_vps_host(&self, host_lower: &str) -> bool {
+        self.vps_hosts.iter().any(|h| h == host_lower)
     }
 
     /// Hot-reload routing rules & preset live without interrupting existing connections!
@@ -455,22 +496,38 @@ impl Router {
 
     fn is_private_or_vps(&self, target: &TargetAddr) -> bool {
         match target {
-            TargetAddr::Ipv4(ip, _) => is_private_v4(*ip) || ip.to_string() == self.vps_host,
+            TargetAddr::Ipv4(ip, _) => is_private_v4(*ip) || self.is_vps_host(&ip.to_string()),
             TargetAddr::Ipv6(ip, _) => {
-                ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    return is_private_v4(v4) || self.is_vps_host(&v4.to_string());
+                }
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || self.is_vps_host(&ip.to_string())
             }
             TargetAddr::Domain(dom, _) => {
-                let host = dom.trim_end_matches('.').to_ascii_lowercase();
+                let host = dom
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if host == "localhost"
-                    || host == self.vps_host
+                    || self.is_vps_host(&host)
                     || host.ends_with(".local")
                     || host.ends_with(".lan")
                     || host.ends_with(".internal")
                 {
                     return true;
                 }
-                if let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>() {
-                    return is_private_v4(v4) || v4.to_string() == self.vps_host;
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    return match ip {
+                        IpAddr::V4(v4) => is_private_v4(v4) || self.is_vps_host(&v4.to_string()),
+                        IpAddr::V6(v6) => {
+                            self.is_private_or_vps(&TargetAddr::Ipv6(v6, target.port()))
+                        }
+                    };
                 }
                 false
             }
@@ -522,7 +579,7 @@ impl Router {
                         reason: "局域网 / 私有地址直连 (geoip:private)".into(),
                     };
                 }
-                if ip.to_string() == self.vps_host {
+                if self.is_vps_host(&ip.to_string()) {
                     return RouteDecision {
                         action: RouteAction::Direct,
                         reason: "VPS 服务器本身直连防回环".into(),
@@ -569,10 +626,20 @@ impl Router {
                 }
             }
             TargetAddr::Ipv6(ip, _) => {
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    drop(rules);
+                    return self.decide_detailed(&TargetAddr::Ipv4(v4, target.port()));
+                }
                 if ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() {
                     return RouteDecision {
                         action: RouteAction::Direct,
                         reason: "IPv6 私有/本地地址直连".into(),
+                    };
+                }
+                if self.is_vps_host(&ip.to_string()) {
+                    return RouteDecision {
+                        action: RouteAction::Direct,
+                        reason: "VPS 服务器本身直连防回环".into(),
                     };
                 }
                 match rules.preset {
@@ -587,9 +654,14 @@ impl Router {
                 }
             }
             TargetAddr::Domain(dom, _) => {
-                let host = dom.trim_end_matches('.').to_ascii_lowercase();
+                let host = dom
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if host == "localhost"
-                    || host == self.vps_host
+                    || self.is_vps_host(&host)
                     || host.ends_with(".local")
                     || host.ends_with(".lan")
                     || host.ends_with(".internal")
@@ -827,6 +899,44 @@ mod tests {
         assert_eq!(
             r.decide(&TargetAddr::Domain("www.google.com".into(), 443)),
             RouteAction::Direct
+        );
+    }
+
+    #[test]
+    fn dual_vps_split_bypasses_both_uplink_and_downlink_hosts_in_global_mode() {
+        let mut rules = RoutingRules::default();
+        rules.preset = RoutingPreset::Global;
+        let r = Router::new_with_vps_hosts(
+            rules,
+            vec![
+                "cn2.example.com".into(),
+                "45.90.99.38".into(),
+                "2001:0db8::0001".into(),
+            ],
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Domain("cn2.example.com".into(), 8443)),
+            RouteAction::Direct
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Ipv4(Ipv4Addr::new(45, 90, 99, 38), 8443)),
+            RouteAction::Direct
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Ipv6("2001:db8::1".parse().unwrap(), 8443)),
+            RouteAction::Direct
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Domain("[2001:db8::1]".into(), 8443)),
+            RouteAction::Direct
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Ipv6("::ffff:45.90.99.38".parse().unwrap(), 8443)),
+            RouteAction::Direct
+        );
+        assert_eq!(
+            r.decide(&TargetAddr::Domain("www.youtube.com".into(), 443)),
+            RouteAction::Proxy
         );
     }
 }

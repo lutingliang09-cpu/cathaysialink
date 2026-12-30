@@ -21,7 +21,9 @@ use crate::inbound::{
 };
 use crate::lan_share::{build_shadowrocket_lan_info, ShadowrocketLanInfo};
 use crate::router::{cn_cidr_range_count, RouteTestResult, Router, RoutingPreset, RoutingRules};
-use crate::sidecar::{sidecar_availability, start_sidecar_for_uri, SidecarHandle};
+use crate::sidecar::{
+    extract_vless_split_info, sidecar_availability, start_sidecar_for_uri, SidecarHandle,
+};
 use crate::subscription::{
     fetch_team_subscription, parse_legacy_uri, LegacyNode, TeamSubscription,
 };
@@ -511,23 +513,49 @@ impl LocaClientEngine {
         }
         drop(g);
         let s = self.settings.lock().clone();
-        let vps_host = self.resolve_active_host(&s).unwrap_or_default();
-        let temp = Router::new(s.routing, vps_host);
+        let vps_hosts = self.resolve_active_hosts(&s);
+        let temp = Router::new_with_vps_hosts(s.routing, vps_hosts);
         temp.test_input(input)
     }
 
-    fn resolve_active_host(&self, s: &AppSettings) -> Option<String> {
-        let id = s.active_node_id.as_deref()?;
+    fn resolve_active_hosts(&self, s: &AppSettings) -> Vec<String> {
+        let Some(id) = s.active_node_id.as_deref() else {
+            return Vec::new();
+        };
+        let mut hosts = Vec::new();
         if let Some(sub) = s.subscriptions.iter().find(|x| x.id == id) {
-            return Some(sub.loca_node.server_host.clone());
+            hosts.push(sub.loca_node.server_host.clone());
+            if let Some(ctrl) = sub.loca_node.tuning.asymmetric_control_endpoint.as_deref() {
+                hosts.push(extract_host_from_endpoint(ctrl));
+            }
+            if let Some(vu) = sub.vless_uri.as_deref().and_then(|u| url::Url::parse(u).ok()) {
+                if let Some(sp) = extract_vless_split_info(&vu) {
+                    hosts.push(sp.uplink_host);
+                    if let Some(dl) = sp.downlink_host {
+                        hosts.push(dl);
+                    }
+                }
+            }
+        } else if let Some(n) = s.nodes.iter().find(|x| x.id == id) {
+            hosts.push(n.server_host.clone());
+            if let Some(ctrl) = n.tuning.asymmetric_control_endpoint.as_deref() {
+                hosts.push(extract_host_from_endpoint(ctrl));
+            }
+        } else if let Some(l) = s.legacy_nodes.iter().find(|x| x.id == id) {
+            if let Ok(u) = url::Url::parse(l.raw_uri.trim()) {
+                if let Some(sp) = extract_vless_split_info(&u) {
+                    hosts.push(sp.uplink_host);
+                    if let Some(dl) = sp.downlink_host {
+                        hosts.push(dl);
+                    }
+                } else if let Some(h) = u.host_str() {
+                    hosts.push(h.to_string());
+                }
+            } else {
+                hosts.push(extract_host_from_endpoint(&l.server_display));
+            }
         }
-        if let Some(n) = s.nodes.iter().find(|x| x.id == id) {
-            return Some(n.server_host.clone());
-        }
-        if let Some(l) = s.legacy_nodes.iter().find(|x| x.id == id) {
-            return l.server_display.split(':').next().map(|h| h.to_string());
-        }
-        None
+        hosts
     }
 
     /// Unified smart import supporting:
@@ -783,8 +811,20 @@ impl LocaClientEngine {
                 let socks_port = handle.socks_port;
                 *sidecar_slot.lock().await = Some(handle);
                 let backend = ProxyBackend::sidecar_only(socks_port, label);
-                let vps_host = leg.server_display.split(':').next().unwrap_or("").to_string();
-                let router = Arc::new(Router::new(routing, vps_host));
+                let mut vps_hosts = Vec::new();
+                if let Ok(u) = url::Url::parse(leg.raw_uri.trim()) {
+                    if let Some(sp) = extract_vless_split_info(&u) {
+                        vps_hosts.push(sp.uplink_host);
+                        if let Some(dl) = sp.downlink_host {
+                            vps_hosts.push(dl);
+                        }
+                    } else if let Some(h) = u.host_str() {
+                        vps_hosts.push(h.to_string());
+                    }
+                } else {
+                    vps_hosts.push(leg.server_display.split(':').next().unwrap_or("").to_string());
+                }
+                let router = Arc::new(Router::new_with_vps_hosts(routing, vps_hosts));
                 let inbound = start_mixed_inbound_backend(
                     local_port,
                     lan_share,
@@ -801,7 +841,11 @@ impl LocaClientEngine {
                 let (session, _inc_s, inc_d) =
                     LocaSession::new(session_id, SessionRole::Client, node.tuning.clone());
                 let transport = ClientTransportManager::start(node.clone(), session.clone(), false);
-                let router = Arc::new(Router::new(routing, node.server_host.clone()));
+                let mut vps_hosts = vec![node.server_host.clone()];
+                if let Some(ctrl) = node.tuning.asymmetric_control_endpoint.as_deref() {
+                    vps_hosts.push(extract_host_from_endpoint(ctrl));
+                }
+                let router = Arc::new(Router::new_with_vps_hosts(routing, vps_hosts));
                 let backend = ProxyBackend::loca_primary(session.clone());
                 let inbound = start_mixed_inbound_backend(
                     local_port,
@@ -835,7 +879,19 @@ impl LocaClientEngine {
                 let (session, _inc_s, inc_d) =
                     LocaSession::new(session_id, SessionRole::Client, node.tuning.clone());
                 let transport = ClientTransportManager::start(node.clone(), session.clone(), false);
-                let router = Arc::new(Router::new(routing, node.server_host.clone()));
+                let mut vps_hosts = vec![node.server_host.clone()];
+                if let Some(ctrl) = node.tuning.asymmetric_control_endpoint.as_deref() {
+                    vps_hosts.push(extract_host_from_endpoint(ctrl));
+                }
+                if let Some(vu) = sub.vless_uri.as_deref().and_then(|s| url::Url::parse(s).ok()) {
+                    if let Some(sp) = extract_vless_split_info(&vu) {
+                        vps_hosts.push(sp.uplink_host);
+                        if let Some(dl) = sp.downlink_host {
+                            vps_hosts.push(dl);
+                        }
+                    }
+                }
+                let router = Arc::new(Router::new_with_vps_hosts(routing, vps_hosts));
                 let backend = ProxyBackend::loca_primary(session.clone());
                 let inbound = start_mixed_inbound_backend(
                     local_port,
@@ -1186,7 +1242,11 @@ impl LocaClientEngine {
         // Multi-port scraping always forces Global proxy on that dedicated port!
         let mut r_rules = RoutingRules::default();
         r_rules.preset = RoutingPreset::Global;
-        let router = Arc::new(Router::new(r_rules, node_cfg.server_host.clone()));
+        let mut vps_hosts = vec![node_cfg.server_host.clone()];
+        if let Some(ctrl) = node_cfg.tuning.asymmetric_control_endpoint.as_deref() {
+            vps_hosts.push(extract_host_from_endpoint(ctrl));
+        }
+        let router = Arc::new(Router::new_with_vps_hosts(r_rules, vps_hosts));
         let inbound = start_mixed_inbound_backend(
             binding.local_port,
             binding.lan_share,
@@ -1731,4 +1791,19 @@ pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
 #[cfg(not(windows))]
 pub fn allow_windows_lan_firewall(port: u16) -> anyhow::Result<String> {
     Ok(format!("当前系统无需 Windows 防火墙放行 (端口 :{port})"))
+}
+
+fn extract_host_from_endpoint(ep: &str) -> String {
+    let s = ep.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return s.to_string();
+    }
+    s.rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| s.to_string())
 }

@@ -416,7 +416,7 @@ export const App: React.FC = () => {
           </div>
           <div>
             <div className="brand-title">CathaysiaLink</div>
-            <div className="brand-sub mono">v{upd?.current_version ?? "2.2.10"}</div>
+            <div className="brand-sub mono">v{upd?.current_version ?? "2.3.0"}</div>
           </div>
         </div>
 
@@ -1305,7 +1305,7 @@ export const App: React.FC = () => {
                 <div>
                   <div className="section-title">版本更新</div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                    当前版本 <span className="mono">v{upd?.current_version ?? "2.2.10"}</span>
+                    当前版本 <span className="mono">v{upd?.current_version ?? "2.3.0"}</span>
                     {" · "}
                     {upd?.install_kind === "nsis_installed" ? "安装版" : "便携版"}
                     {upd?.latest_version && upd.latest_version !== upd.current_version

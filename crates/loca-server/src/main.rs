@@ -1,6 +1,7 @@
 mod orchestrator;
 mod outbound;
 mod panel;
+mod relay;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,7 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -117,10 +118,21 @@ struct Args {
     #[arg(long)]
     no_panel: bool,
 
-    /// Standalone Dual-VPS asymmetric uplink/control L4 TCP relay mode (`LISTEN=UPSTREAM`, repeatable).
-    /// Example on a CN2/9929/CMIN2 VPS: `--relay-map 0.0.0.0:443=dl.example.com:443 --relay-map 0.0.0.0:8443=dl.example.com:8443`
-    #[arg(long = "relay-map", value_name = "LISTEN=UPSTREAM")]
+    /// Standalone Dual-VPS asymmetric uplink/control L4 TCP relay mode (`LISTEN=UPSTREAM[@GUARD]`, repeatable).
+    /// Supports `@xhttp-uplink` (auto-disconnects broken clients pulling downlink through the premium relay),
+    /// `@cyl-ctrl` (CYL-Proto v2 control uplink), or `@none` (raw bidirectional splice).
+    /// Example on a CN2/9929/CMIN2 VPS:
+    /// `--relay-map 0.0.0.0:443=dl.example.com:443@cyl-ctrl --relay-map 0.0.0.0:8443=dl.example.com:8443@xhttp-uplink`
+    #[arg(long = "relay-map", value_name = "LISTEN=UPSTREAM[@GUARD]")]
     relay_maps: Vec<String>,
+
+    /// Override per-connection downlink-leak kill threshold in KiB for `@xhttp-uplink` relay maps (default: 256).
+    #[arg(long = "relay-max-s2c-kb", value_name = "KIB")]
+    relay_max_s2c_kb: Option<u64>,
+
+    /// Optional local HTTP JSON status bind address in `--relay-map` mode (e.g. `127.0.0.1:19100`).
+    #[arg(long = "relay-status-addr", value_name = "IP:PORT")]
+    relay_status_addr: Option<String>,
 }
 
 struct LineTrafficCounter {
@@ -724,14 +736,19 @@ async fn query_dns_over_udp_direct(target: &TargetAddr, query: &[u8]) -> anyhow:
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Standalone Dual-VPS Asymmetric Relay Mode (`--relay-map LISTEN=UPSTREAM`)
+    // Standalone Dual-VPS Asymmetric Relay Mode (`--relay-map LISTEN=UPSTREAM[@GUARD]`)
     if !args.relay_maps.is_empty() {
         let _ = init_logging(
             &args.data_dir.join("logs"),
             "loca-relay",
             "loca_server=info",
         );
-        return run_relay_mode(&args.relay_maps).await;
+        return relay::run_relay_mode(
+            &args.relay_maps,
+            args.relay_max_s2c_kb,
+            args.relay_status_addr.as_deref(),
+        )
+        .await;
     }
 
     let db_path = args
@@ -1423,87 +1440,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     orchestrator.shutdown().await;
-    Ok(())
-}
-
-/// High-speed zero-DB L4 TCP bidirectional splice relay for Dual-VPS Asymmetric Uplink/Control
-/// (deployed on a premium CN2/9929/CMIN2 VPS forwarding `:443` / `:8443` to the main 4837 VPS).
-async fn run_relay_mode(relay_maps: &[String]) -> anyhow::Result<()> {
-    let mut parsed: Vec<(String, String)> = Vec::with_capacity(relay_maps.len());
-    for raw in relay_maps {
-        let Some((listen, upstream)) = raw.split_once('=') else {
-            anyhow::bail!("Invalid --relay-map '{raw}'; expected LISTEN=UPSTREAM (e.g. 0.0.0.0:443=dl.example.com:443)");
-        };
-        let l = listen.trim();
-        let u = upstream.trim();
-        if l.is_empty() || u.is_empty() {
-            anyhow::bail!("Invalid --relay-map '{raw}'; listen and upstream must be non-empty");
-        }
-        parsed.push((l.to_string(), u.to_string()));
-    }
-
-    let conn_limit = Arc::new(Semaphore::new(4096));
-    let mut handles = Vec::with_capacity(parsed.len());
-    for (listen_addr, upstream_addr) in parsed {
-        let listener = TcpListener::bind(&listen_addr).await?;
-        info!("CYL Dual-VPS Relay listening on {listen_addr} -> {upstream_addr}");
-        let sem = conn_limit.clone();
-        handles.push(tokio::spawn(async move {
-            loop {
-                let (mut inbound, peer) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        warn!("Relay accept error on {listen_addr}: {e}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    debug!("Relay {listen_addr} reached 4096 concurrent connection cap; dropping {peer}");
-                    continue;
-                };
-                let up = upstream_addr.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = inbound.set_nodelay(true);
-                    match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&up)).await
-                    {
-                        Ok(Ok(mut outbound)) => {
-                            let _ = outbound.set_nodelay(true);
-                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                &mut inbound,
-                                &mut outbound,
-                                64 * 1024,
-                                64 * 1024,
-                            )
-                            .await;
-                        }
-                        Ok(Err(e)) => debug!("Relay {peer} -> {up} connect failed: {e}"),
-                        Err(_) => debug!("Relay {peer} -> {up} connect timeout"),
-                    }
-                });
-            }
-        }));
-    }
-
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-
-    info!("Shutting down CYL Dual-VPS Relay...");
-    for h in handles {
-        h.abort();
-    }
     Ok(())
 }
 
