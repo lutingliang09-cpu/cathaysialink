@@ -149,6 +149,18 @@ impl<T> PriorityQueue<T> {
             || self.p2.iter().any(pred)
     }
 
+    pub fn min_key<K: Ord, F>(&self, f: F) -> Option<K>
+    where
+        F: Fn(&T) -> Option<K>,
+    {
+        self.p0
+            .iter()
+            .chain(self.p1.iter())
+            .chain(self.p2.iter())
+            .filter_map(f)
+            .min()
+    }
+
     /// Pop only high-priority P0/P1 frames (never blocked by P2 bulk carrier saturation!).
     pub fn pop_hi(&mut self) -> Option<(Priority, T)> {
         if let Some(item) = self.p0.pop_front() {

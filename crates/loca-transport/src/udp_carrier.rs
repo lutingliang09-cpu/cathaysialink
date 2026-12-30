@@ -86,7 +86,13 @@ impl Controller for QuinnBrutalController {
     }
 
     fn window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 16, 4 * 1024 * 1024)
+        // LocaSession already runs the authoritative DelayBoundedBrutal CC (with rx_goodput_bps,
+        // rx_loss_ppm FEC split, and EDT pacing). Keep Quinn's transport window at a generous
+        // non-collapsing >=2MB BDP floor so Quinn's internal Pacer never double-throttles datagrams!
+        self.inner
+            .cwnd_bytes()
+            .max(2 * 1024 * 1024)
+            .clamp(self.mtu * 24, 8 * 1024 * 1024)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -94,7 +100,10 @@ impl Controller for QuinnBrutalController {
     }
 
     fn initial_window(&self) -> u64 {
-        self.inner.cwnd_bytes().clamp(self.mtu * 24, 512 * 1024)
+        self.inner
+            .cwnd_bytes()
+            .max(2 * 1024 * 1024)
+            .clamp(self.mtu * 32, 4 * 1024 * 1024)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -105,21 +114,27 @@ impl Controller for QuinnBrutalController {
 fn build_transport_config(cc_cfg: CongestionConfig, obfs_enabled: bool) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(DelayBoundedBrutalFactory::new(cc_cfg)));
-    transport.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
+    // Tolerate real China->DE evening-peak jitter reordering (netem 20ms±20ms normal / Nezha waves)
+    // instead of RFC 9002's tiny default `packet_threshold = 3` (which falsely triggers QUIC loss
+    // events on every minor packet reorder!) and keep 20s idle timeout to survive 15s pulse storms.
+    transport.packet_threshold(128);
+    transport.time_threshold(1.5);
+    transport.max_idle_timeout(Some(VarInt::from_u32(20_000).into()));
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
     // Sized cleanly below PPPoE 1480 / LTE 1420 MTU (accounting for 14B UDP obfs header when enabled)
-    // so 1228B data + 1279B FEC frames stay inside single datagrams with zero IP fragmentation.
+    // AND keep `min_mtu = 1340` so PLPMTUD under 15-20% loss NEVER drops `max_datagram_size()` below
+    // 1279B (`FecRepair` size) and forces FEC/StreamData onto head-of-line-blocked `fallback_tx`!
     let init_mtu = if obfs_enabled { 1360 } else { 1400 };
     let upper_mtu = if obfs_enabled { 1400 } else { 1440 };
     transport.initial_mtu(init_mtu);
-    transport.min_mtu(1280);
+    transport.min_mtu(1340);
     let mut mtu_disc = MtuDiscoveryConfig::default();
     mtu_disc.upper_bound(upper_mtu);
     transport.mtu_discovery_config(Some(mtu_disc));
-    // Tight 256 KB datagram send buffer so `send_datagram_wait` applies smooth pacing backpressure
-    // instead of buffering multi-MB bursts and silently dropping packets!
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(256 * 1024);
+    // 1 MB datagram send buffer pairs with LocaSession's smooth token-bucket pacer so
+    // high-RTT (200-350ms) 4K + 35% interleaved FEC never hits artificial inner-queue drops!
+    transport.datagram_receive_buffer_size(Some(6 * 1024 * 1024));
+    transport.datagram_send_buffer_size(1024 * 1024);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(64));
     transport.max_concurrent_uni_streams(VarInt::from_u32(64));
     Arc::new(transport)
@@ -360,7 +375,19 @@ impl Carrier for TurboUdpCarrier {
                 Err(_) => return Err(ProtoError::SessionClosed),
             }
         }
-        // Oversized frame (e.g. large FEC repair symbol on low-MTU path): send on fallback QUIC stream
+        // Oversized frame (e.g. large Datagram frame on low-MTU path): send on fallback QUIC stream
+        if matches!(
+            frame.frame_type,
+            loca_proto::FrameType::StreamData | loca_proto::FrameType::FecRepair
+        ) {
+            tracing::warn!(
+                carrier_id = self.id,
+                frame_type = ?frame.frame_type,
+                encoded_len = encoded.len(),
+                max_dg,
+                "TurboUdp fell back to reliable QUIC stream (potential HoL blocking)"
+            );
+        }
         let mut tx = self.fallback_tx.lock().await;
         let len_bytes = (encoded.len() as u16).to_be_bytes();
         tx.write_all(&len_bytes)

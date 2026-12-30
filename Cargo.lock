@@ -875,7 +875,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "loca-bench"
-version = "0.1.0"
+version = "2.2.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "loca-client"
-version = "0.1.0"
+version = "2.2.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "loca-proto"
-version = "0.1.0"
+version = "2.2.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "loca-server"
-version = "0.1.0"
+version = "2.2.10"
 dependencies = [
  "anyhow",
  "axum",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "loca-transport"
-version = "0.1.0"
+version = "2.2.10"
 dependencies = [
  "anyhow",
  "async-trait",
